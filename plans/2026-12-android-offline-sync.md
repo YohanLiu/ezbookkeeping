@@ -1,8 +1,8 @@
-# ezBookkeeping 安卓离线记账 + 七牛云同步 · 详细设计 v8
+# ezBookkeeping 安卓离线记账 + 七牛云同步 · 详细设计 v11
 
-> 状态：设计稿 v8（未实施任何代码改动）
-> 日期：2026-12-28
-> 分支：`android`（fork: YohanLiu/ezbookkeeping，upstream: mayswind/ezBookkeeping，已同步至 6f694f26）
+> 状态：设计稿 v11（未实施任何代码改动）
+> 日期：2026-12-30
+> 分支：`android`（fork: YohanLiu/ezbookkeeping，upstream: mayswind/ezBookkeeping，代码基线 6f694f26）
 > 本文档不含任何密钥、真实内网主机名等敏感信息，可自行决定是否提交到 fork。
 
 ## v1 → v2 变更记录
@@ -115,6 +115,27 @@
 | 9 | 落实 v8 §3 三项：`sync_state` 增 `last_batch_seq`（bootstrap 与 `last_changes_key` 一同从快照初始化）；§8.3 流程块统一为“先合并、同一事务一次落库”；§10/§15 残留“取最新 `batch_key`”改“取最大 `batch_seq`” | review-v8 §3 / review-v9 §3 |
 | 10 | §3 标题/新增 D17–D19、§5 验收新增并发互斥/seq 不复用/数值序回放/同秒槽位/余额不跳变/离线图片项、§14/§15/§17 标题版本标签与内容、附录 A 补 2 条证据行 | 同步一致性 |
 
+## v8 → v11 变更记录
+
+依据 `reviews/2026-12-android-offline-sync-review-v10.md`（评审 v8）与 `reviews/2026-12-android-offline-sync-review-v11.md`（落实复核 + 独立审核）修订。经对照源码逐条核实：**v10 的 B1–B3、H1–H2 与 3 项待补充全部属实**；v11 的 N1–N10 全部核实成立。此外，本次修稿端到端联立推演时又自查出一处 v7/v8 遗留的崩溃重发断链缺陷（见 #4 `pending_batch` 事务性发件箱）和 Σ 对照基准被覆盖问题（见 #9），一并闭环。原 v8 已提交在 git commit `72896376`，回退用 git，无需备份文件。（版本编号说明：为与最新审核轮次 `review-v11` 对齐，设计稿版本由 v8 直接升至 **v11**，不占用中间的设计 v9/v10 编号；v8 实际生效的前序修订见上方历史记录。）
+
+| # | 变更 | 来源与核实结论 |
+|---|---|---|
+| 1 | **补应用过滤条件纠正（修掉“跳过形同虚设”）**：废除 v7/v8 的“补应用遍历全部剩余 deferred、不受条件②约束”。补应用只处理 **`!isPendingRef(r.replay_ref)`** 的 deferred 行（统一谓词 `isPendingRef`，见 #2/D11）；`isPendingRef` 仍为 true 的 deferred 行继续保留并仅在“当前批次信封确实包含该行”时更新 `batch_key`/`batch_seq`（条件②保留原 `replay_ref`）。合并取最大 `batch_seq` → **事务外**按 `batch_key` GET 齐批次信封 → 单事务落库并删已落库 deferred | v10-B1（属实且比审核更重：v8 在同一轮合并就会把刚跳过的行落库删 deferred → 永久双账 + re-key 撞 PK 卡死，review-v8 抽查漏判） |
+| 2 | **统一谓词 `isPendingRef` 完整定义**：先按前缀分流——普通 `<deviceId>:<seq>`（真回放）与 `hold:<deviceId>:<seq>`（核查挂起，配套新增 `origin:"hold"` 标记）；两类都先校验 `refDeviceId == sync_state.device_id`（不等返回 false）且查不到本地 outbox 返回 false；普通 ref 查到行返回 `status != 'acked'`，`hold:` 前缀返回 `status IN ('pending','pushed')`（核查一结束无论成败立即释放）；格式非法返回 false 并告警 | v10-H2（属实：原谓词丢 `deviceId`，A 会误跳过 B 同 seq 的回放）+ 修稿对 `unknown` 候选挂起的闭环补充（D19） |
+| 3 | **崩溃恢复改为 `unknown` 禁自动重 POST + 快照查证人工确认**：删除“`<300s` 带 `clientSessionId` 自动重试”和“超时未命中/唯一配对自动重放”。`replay_ledger`（只存确定结论 `success`/`failed`）与 `in_flight`（存未决 `posting`/`unknown`）在同一 `state.db` 事务内迁移、互斥；遗留 `in_flight` 先查账本自检。`unknown` 只用 Backup 快照在放宽窗口内查候选供人工确认；确认已落库（指定 serverId）补账本发 ack，确认未落库后才可人工触发重放或退回手机 `failed` | v10-B2（属实：`<300s` 自动重试在服务端 goroutine 仍在跑、容器重启缓存清空、去重开关关闭三种情况必双穿；字段匹配双向误判）；v10-H1（跨秒漏窗并入快照宽窗口）；v10-补充3（事务边界与两表互斥） |
+| 4 | **daemon `pending_batch` 事务性发件箱 + 链式哈希指纹（替代“旧指纹重 diff 重发跳号”）**：本次修稿自查发现 v8 的 V7-2 重发规则有 A→B→A 漏洞——批次 k 已 PUT 成功但指纹未提交时崩溃，若某行随后从 B 改回旧值 A，下轮用旧指纹重 diff 会漏掉该行（手机已消费批次 k 的 B 却再也收不到回 A）。改为：在 `state.db` 先落 `pending_batch`（含 `batchSeq`、`object_key`、完整 `envelope_bytes`、`hash_delta`）→ PUT 该固定 `object_key` 与同一份字节 → **PUT 成功后在同一 `state.db` 事务内应用 `hash_delta` 更新行哈希指纹并删 `pending_batch`**；未清 `pending_batch` 前不做新 diff，重发永远 PUT **同 key 同字节**（幂等覆盖、跳号都不需要、打标字节级冻结） | 修稿联立自查（对 v10-B3 同类断链根因在 daemon changes 路径的同源闭环）；V7-2 升级为严格有序不丢链 |
+| 5 | **bootstrap 从同一份已发布快照生成 + `epoch` 同步纪元**：daemon 完成一轮正常 diff 发布（`pending_batch` 清空、指纹已推进到 `S_now`）后，直接用内存里同一份 `S_now`（禁止另做 Backup）序列化 bootstrap，内嵌当前已发布游标 `lastChangesKey`/`batchSeq` 与 `epoch`；手机 `last_batch_seq`/`last_changes_key`/`epoch` 只从快照初始化。`manifest.json`/信封带 `epoch`，仅人工处置 daemon `state.db` 全毁时递增；手机每轮 GET `manifest.json` 发现 `epoch` 变化则走 re-bootstrap 并冻结旧未确认 outbox 交人工核对 | v10-B3（属实：新快照 B 绑旧游标 k 导致 A→B→A 漏 diff 或老手机漏 A→B）；v11-N8（`batchSeq` 高水位入桶 `daemon_state.json` + `state.db` 灾备与 `epoch` 兜底） |
+| 6 | **daemon 回放 HTTP 契约与结果三分法（代码级硬阻塞修复）**：daemon `POST /api/v1/transactions/add.json` 必须带 `X-Timezone-Offset: <payload.utcOffset>`（分钟；缺省时 `context_web.go` `Atoi("")` 报错导致创建必返回 `ErrClientTimezoneOffsetInvalid`）。结果三分：`success`（200 且 `success:true`）；`failed`（**仅 HTTP 4xx 且合法 JSON 含数字 `errorCode`**——中间件或 `DoTransaction` 提交前拒绝，`database.go:59-62` 回滚未落库；注意 `ErrTooMuch` 是 400 而 `ErrOperationFailed`/`ErrDatabaseOperationFailed` 是 500，故不能按 5xx 笼统判失败，也不能把 5xx 当确定未落库）；其余全部（5xx 含 500 JSON 错误、非 JSON/HTML、超时、断连）→ `unknown` | v11-N1（属实：方案 0 处提时区头）；结果判据源码核实：`utils/api.go:68` 按 `HttpStatusCode` 输出，`errs/transaction.go:14,24,35` 为 400，`errs/global.go:11`、`errs/database.go:12` 为 500 |
+| 7 | **回放前快照预检 `MODIFY_BALANCE` 反向时间约束**：源码 `:2755-2769` 规定普通交易（含转账对手账户）时间若 `<=` 账户任一未删 `MODIFY_BALANCE` 的 `transaction_time` 必报 `ErrCannotAddTransactionBeforeBalanceModificationTransaction`（400）。N6 原引 `2737-2769` 只写了禁离线建 `MODIFY_BALANCE`，漏了普通交易受限分支。daemon 预检给出专门失败原因码 `before_balance_modification`，手机提示用户确认改时间到调整之后（新 `seq` 重试）或放弃，**禁止 daemon 静默改时间** | v11-N2（属实：N6 漏读同段 `else` 分支） |
+| 8 | **outbox 外层信封 + 失败重试/放弃闭环状态机**：桶内 outbox JSON 明确为 `{v, epoch, deviceId, seq, localId, relatedLocalId, clientSessionId, createdAt, payloadHash, payload}`，`ack.localId/relatedLocalId` 取自外层信封（API 请求/响应无此字段）。手机 outbox 状态机 `pending → pushed → (acked \| failed)`，`abandoned` 仅从 `failed` 进入；**重试分配新 `seq`、沿用原 `local_id`/`related_local_id`、新 `clientSessionId`**（同事务把旧行标 `abandoned` 并置 `pending_confirm=1` 经 `confirm.ignoredSeqs` 通知 daemon 清理），绝不复用旧 `seq` 撞账本空转；**放弃仅限 `failed`**，单事务删本地临时交易/tag_index/notes 并通知 daemon；`unknown` 期间本地保持 `pushed` 显示“同步核查中”，禁直接放弃 | v11-N5（属实：复用旧 seq 命中账本跳过重试报废、`ack.localId` 无来源、放弃未定义） |
+| 9 | **ack 携带完整服务端行 + 幂等 re-key + 手机 ack 入口幂等**：ack 除原有 ID/时间/`serverTagIndexes` 外，直接携带 D14 读回的两腿 `transaction` 完整行、全部 `tag_index` 完整行与 `notes` 完整行（零额外 Backup 次数，采纳 V7-1 方案乙）。re-key 单事务内**先删本地临时行与目标 serverId 残留行、再插入 ack 完整行**（不写主键 UPDATE 撞 PK，本地无 `X1` 时同一套代码直接 upsert 落库），写 `id_map` + `outbox acked` + `pending_confirm=1`，**不删 deferred**。手机 PULL acks 先查本地：`status=='acked'/'abandoned'` 或 `id_map` 已有映射则跳过 re-key、幂等置 `pending_confirm=1` 继续处理后续 seq（防 `confirm` 发送失败重收撞 PK 队头阻塞）。`outbox` 增 `pending_confirm` 列，PUT `confirm` 成功才清零 | v10-补充3/1、v11-N6（属实：`confirm` 前崩溃必重收 ack，v8 非幂等 re-key 必撞 PK）；review-v7 V7-1 方案乙 |
+| 10 | **S3 LIST 全分页 + changes key `batchSeq` 前置 + `confirm/` 消费即删**：所有 LIST 循环处理 `IsTruncated`/`ContinuationToken`；changes key 改为 `changes/<12位零填充batchSeq>-<13位ms ts>.json`，手机 `LIST` 带 `start-after=last_changes_key` 并按数值 `batchSeq` 排序/合并；手机只在有 `pending_confirm` 行时 PUT `confirm`（载荷含 `ackedSeqs`/`ignoredSeqs`/`epoch`）；daemon 每轮**先处理 `confirm/`**：单事务置 `confirmed=true`（幂等）→ 删对应 `acks` 与 `ignoredSeqs` 残留 `outbox` → DELETE 该 `confirm` 对象 | v11-N3（属实：方案对 LIST 分页 0 提及，`changes/` P1 全保留 + `<ts>` 在前超 1000 后静默卡死，`confirm/` 只增不减约 1 个月超 1000） |
+| 11 | **Σ 公式按源码精确到列，且 `account.balance` 列只存服务端对照值**：本地余额 `Σ` 按 DB `type` 分别取 `MODIFY_BALANCE:+RelatedAccountAmount`、`INCOME:+Amount`、`EXPENSE:-Amount`、`TRANSFER_OUT:-Amount`、`TRANSFER_IN:+Amount`，且**每行只计入自身 `AccountId`**（第二腿 `Amount` 已是目的币种金额，其 `RelatedAccountAmount` 是源币种金额）。本地 `account.balance` 列保留 changes 同步的服务端 `balance` 不被本地覆盖（作漂移告警对照基准），UI 与首页聚合读 repo 实时/缓存 Σ，漂移仅告警显示本地 Σ | v11-N4（属实：v8 “两条腿按 `RelatedAccountAmount`”会把源币种金额错加/重复计）；修稿补充 `account.balance` 对照基准不可覆盖（否则漂移告警永远比对自身） |
+| 12 | **临时负数 ID（含临时 `TagIndexId`）事务内分配**：废弃 `秒×10^6+自增`（重启归零/时钟回拨撞 `TransactionId` PK，全局计数 >10^6 跨秒重叠），改为在本地 SQLite 写事务内对负 ID 取 `COALESCE(MIN(col),0)-1`（`transaction_id` 与 `tag_index_id` 各自独立分配，首值 -1、-2…严格递减、永不复用） | v10-补充2（属实）+ 补充本地临时 `tag_index_id` 缺失规则 |
+| 13 | **前端本地模式单一路由层与资源降级落地**：统一在 `src/lib/services.ts` 拦截本地模式已镜像读 API、`addTransaction` 与 `getProfile` 等并返回 `AxiosResponse<ApiResponse<T>>` 结构（所有适配器函数 `await dbReady`），补齐 `getAllTransactionTemplates`（防 `HomePage` `showToast`）、`getProfile`、`getTransaction`、`getAllUserCustomIcons`（P1 返回成功空列表让自定义图标回退 `f7-icon`）。非 `addTransaction` 的写方法在适配层硬拒绝。图片不在 `services.ts` 拦（`<img>` 不经 axios），改为 repo 返回 VO **省略 `pictures`** 且 `editable:false`（利用 `ListPage.vue:311,315` 原生隐藏编辑/删除按钮），P1 恒不请求 `/pictures/*`。`user` 表导出列白名单剔除 `password`/`salt`/`last_login_unix_time` | v11-N9（属实：`<img>` 与自定义图标绕过 axios、`loadAllNormalTemplates` toast 漏项、密码哈希入快照）；v11-N7（`§10:671` 在线编辑直连残留删除，补 `TransactionInfoResponse` 字段映射契约） |
+| 14 | **灾难重建、高水位与文字证据同步**：灾难恢复区分整库备份恢复与全新安装（无本地临时行时 ack 完整行直接 upsert 落库、未确认 outbox 单列“待同步任务”展示不重复计入余额）；`device_state` 在删 `outbox` 前写、404 按 0；`TransactionEditScope` 受限列为回放失败原因；修正 §1.1 软删 `.Cols` 措辞、软删行也占同秒槽位、第二腿 `:2838` 插入无重试、`:2835` 跨秒分支正常路径不可达；新增 D20–D25，同步 D1–D19、§4–§17 与附录 A | v10-补充1、review-v8 §3、v11-N8/N10 及修稿一致性自查 |
+
 ---
 
 ## 1. 背景与现状
@@ -126,25 +147,31 @@
 ```
 
 - 后端：Go + Gin + XORM，官方 Docker 镜像（latest 构建于 2026-11-21），`docker-compose.yml` 部署
-- 数据库：SQLite 单文件（约 2.7MB，~7000 笔交易，4 账户，114 分类）；**rollback journal 模式**，连接串 `file:%s?cache=shared&mode=rwc`，无任何 PRAGMA（`pkg/datastore/datastore_container.go:146-148`）
-- 前端：Vue3 + TS；移动端 Framework7、桌面 Vuetify；纯 PWA，**零离线业务能力**；唯一请求层 `src/lib/services.ts`（全仓唯一 axios 出口，约 150 个方法）
+- 数据库：SQLite 单文件（约 2.7MB，~7000 笔交易，4 账户，114 分类）；**rollback journal 模式**，连接串 `file:%s?cache=shared&mode=rwc`，无任何 PRAGMA（`pkg/datastore/datastore_container.go:146-148`）；XORM 默认 SnakeMapper 列名为 snake_case（`:96` `NewEngineGroup` 未自定义 mapper）
+- 前端：Vue3 + TS；移动端 Framework7、桌面 Vuetify；纯 PWA，**零离线业务能力**；统一 axios 出口 `src/lib/services.ts`（约 150 个方法，`ApiResponsePromise<T> = Promise<AxiosResponse<ApiResponse<T>>>`，`:243`），前端每次请求会带 `X-Timezone-Offset` 与 `X-Timezone-Name` 请求头（`services.ts:258,266`）
 - 每张业务表自带 `Uid`、`Deleted` 软删除、`UpdatedUnixTime`
-- 服务端 ID 生成器：自研 63bit = `unixTime(32) + uuidType(4) + uuidServerId(8) + seq(19)`（`pkg/uuid/internal_generator.go:64`），**不是 snowflake**
+- 服务端 ID 生成器：自研 63bit = `unixTime(32) + uuidType(4) + uuidServerId(8) + seq(19)`（`pkg/uuid/internal_generator.go:64`），**不是 snowflake**，服务端 ID 恒为正数
 - **服务端创建交易时无条件重分配 ID 和时间戳**（`pkg/services/transactions.go:599-608`）；创建请求体无 id 字段（`pkg/models/transaction.go:165-181`）
-- **无期初余额列**：建账户时初始余额生成为一条 `MODIFY_BALANCE` 流水（`pkg/services/accounts.go:259-295`）；余额由原子增量 SQL 维护（`transactions.go:2959-2981`）
+- **无期初余额列**：建账户时初始余额生成为一条 `MODIFY_BALANCE` 流水（`pkg/services/accounts.go:259-295`，其中 `Amount` 与 `RelatedAccountAmount` 都等于初始余额）；之后服务端对 `MODIFY_BALANCE` 会把 `Amount` 视为目标余额、把差额 `Amount - 当前balance` 存入 `RelatedAccountAmount`（`transactions.go:2747,2753-2754`）；账户余额由原子增量 SQL 维护（`transactions.go:2959-2981`）
+- **普通交易不能早于账户既有余额调整（v11 核实，N6 同源段落的 `else` 分支）**：非 `MODIFY_BALANCE` 交易（收入/支出/转账）若归一后的 `transaction_time` 小于或等于源账户（转账还包含目标账户 `related_account_id`）任一未删 `MODIFY_BALANCE` 的 `transaction_time`，服务端拒绝并返回 `ErrCannotAddTransactionBeforeBalanceModificationTransaction`（`transactions.go:2755-2769`；HTTP 400，`pkg/errs/transaction.go:35`）。`MODIFY_BALANCE` 自身仅允许账户尚无未删流水时创建（`:2738-2744`）
+- **服务端从流水重算余额的精确口径**（`transactions.go:145-155,240-250`，与增量维护 `:2887-2951` 一致）：**每一行只计入它自己的 `AccountId`**（不同时对 `RelatedAccountId` 再记一笔），贡献值为——`MODIFY_BALANCE(1): +RelatedAccountAmount`、`INCOME(2): +Amount`、`EXPENSE(3): -Amount`、`TRANSFER_OUT(4): -Amount`、`TRANSFER_IN(5): +Amount`。转账第二腿行的 `AccountId` 是目的账户、`Amount` 是目的币种金额，其 `RelatedAccountAmount` 反而是源币种金额（`GetRelatedTransferTransaction`，`:2237-2241`）；DB 中第二腿 `Type = TRANSFER_IN(5)`（`:2220,2233`），API 请求类型 `type=4` 仅映射主腿为 `TRANSFER_OUT`（`api/transactions.go:3509-3510`）
+- **创建/修改请求时区头必填（v11 核实）**：`POST /api/v1/transactions/add.json`（`cmd/webserver.go:323,404`；前端 `services.ts:699`）在 `TransactionCreateHandler` 调 `c.GetClientTimezone()`（`pkg/api/transactions.go:1287-1291`），失败直接返回 `ErrClientTimezoneOffsetInvalid`；`GetClientTimezone` 先读 `X-Timezone-Name`（合法 IANA 名可直接成功），否则读 `X-Timezone-Offset` 并 `strconv.Atoi`（单位分钟，`context_web.go:221-239,258-274`）——**两个头都缺或值非法必报错**
+- **创建事务回滚与错误 HTTP 状态码（v11 核实）**：`CreateTransaction` 整体包在 `DoTransaction` 中（`transactions.go:644-646`），`fn` 返回 err 时执行 `sess.Rollback()`（`pkg/datastore/database.go:59-62`），`Commit` 在最后一步（`:64`）。服务端用 `c.AbortWithStatusJSON(err.HttpStatusCode, ...)` 返回带 `errorCode` 的 JSON（`pkg/utils/api.go:59-69`）：参数/业务拒绝为 **HTTP 400**（如 `ErrTooMuchTransactionInOneSecond`、`ErrCannotAddTransactionBeforeBalanceModificationTransaction`、`ErrCannotCreateTransactionWithThisTransactionTime`，`pkg/errs/transaction.go:14,24,35`），而 `ErrOperationFailed` / `ErrDatabaseOperationFailed`（如二次插入仍撞 UNIQUE）为 **HTTP 500**（`pkg/errs/global.go:11`、`database.go:12`）。P1 因 `pictureIds` 恒空，正常创建分支在 `CreateTransaction` 成功（`:1420`）后不会再产生失败返回（`:1429` 无返回错误、`:1433` 图片 token 分支跳过）
 - **无 schema 版本表**：xorm `Sync2` 自动加列/加索引（`pkg/datastore/database.go:92-93`）
-- API Token（`USER_TOKEN_TYPE_API`）为**账号全权限**，scope 机制仅对 NORMAL token 生效（`pkg/services/tokens.go:490-529`）
-- clientSessionId 重复提交检查：受 `EnableDuplicateSubmissionsCheck` 开关控制（`duplicateSubmissionsInterval > 0` 才启用），存**内存缓存、有过期时间**（`pkg/api/transactions.go:1387-1429`、`pkg/duplicatechecker/in_memory_duplicate_checker.go:42`）
-- 图片接口 `GET /pictures/*` **禁用 API Token**（`pkg/middlewares/authorization.go:28-30`）
-- **软删除不更新 `updated_unix_time`**（v6 核实）：所有软删/子表删除 SQL 一律 `.Cols("deleted","deleted_unix_time")`（`transactions.go:1995,2004,2014,2021,2028,1127,1191,1233`、`accounts.go:584,776,865`、`transaction_categories.go:406,440`、`transaction_tags.go:421,455`、`transaction_tag_groups.go:176,210`、`transaction_templates.go:251,277`），全仓 0 例外；`DeletedUnixTime` 无 xorm 索引（`pkg/models/transaction.go:148`）；`transaction_tag_index` 仅改时间时也不 bump（`transactions.go:1218`）
-- **创建接口返回体不含第二腿 ID / `TagIndexId` / `Notes`**（v6 核实）：`ToTransactionInfoResponse`（`pkg/models/transaction.go:683-699`）只有主腿字段；`Time` 是秒、`TimeSequenceId` 才是 `transaction_time`；去重命中分支不补 `Notes`（`pkg/api/transactions.go:1402` vs `:1431`）
-- **标签索引/备注/图片只挂主腿**（v6 核实）：`transactions.go:610-621`、`:2851-2857`、`:2866-2878`；第二腿由 `GetRelatedTransferTransaction`（`:2229-2249`）构造，不生成任何子表行
+- **API Token（`USER_TOKEN_TYPE_API`）为账号全权限**，scope 机制仅对 NORMAL token 生效（`pkg/services/tokens.go:490-529`）
+- **clientSessionId 重复提交检查**：受 `EnableDuplicateSubmissionsCheck` 开关控制（`duplicate_submissions_interval > 0` 才启用，`pkg/settings/setting.go:1071-1073`），存**内存 go-cache、有过期时间**（默认 `duplicate_submissions_interval = 300` 秒，`conf/ezbookkeeping.ini:497`；`pkg/duplicatechecker/in_memory_duplicate_checker.go:23,42`）；API 顺序为 `GetSubmissionRemark`（`api/transactions.go:1388`）→ `CreateTransaction`（`:1420`）→ `SetSubmissionRemarkIfEnable`（`:1429`，建账提交后才写缓存），且 `Get`/`Set` 本身无 mutex（`in_memory_duplicate_checker.go:30-43`）
+- 图片接口 `GET /pictures/*` 使用 query token 鉴权且 `allowedAPIToken=false`，**禁用 API Token**（`pkg/middlewares/authorization.go:28-30,147,168-172`）
+- **软删除不更新 `updated_unix_time`**：软删均不 bump `updated_unix_time`（交易/子表 `.Cols("deleted","deleted_unix_time")`，`transactions.go:1995,2004,2014,2021,2028,1127,1191,1233` 等；账户/子账户软删 `.Cols("balance","deleted","deleted_unix_time")` 同时清零 balance，`accounts.go:564,756,845`；分类/标签/标签组/模板同），全仓软删 0 例外；`DeletedUnixTime` 无 xorm 索引（`pkg/models/transaction.go:148`）；`transaction_tag_index` 仅改时间时也不 bump（`transactions.go:1218`）。全仓 `\.Delete\(` 业务硬删仅在非镜像表（2FA / 外部认证 / token / 云设置），10 张镜像表无硬删
+- **创建接口返回体不含第二腿 ID / `TagIndexId` / `Notes`**：`ToTransactionInfoResponse`（`pkg/models/transaction.go:429-451,683-699`）只有主腿视角字段，无 `relatedId`；`Time` 是 Unix 秒、`TimeSequenceId` 才是 `transaction_time`；去重命中分支不补 `Notes`（`pkg/api/transactions.go:1402` vs `:1431`）
+- **标签索引/备注/图片只挂主腿**：`transactions.go:610-621`、`:2851-2878`；第二腿由 `GetRelatedTransferTransaction`（`:2215-2252`）构造，不生成子表行
+- **列表 API 隐藏/合并第二腿（不能用于分别匹配两腿）**：列表查询固定 `noDuplicated=true`（`api/transactions.go:186`），`type=0` 且无单账户限制时 SQL 只查 `type IN (1,2,3,4)`（`transactions.go:3113-3119`）；即使单账户查出 `TRANSFER_IN` 行，`getTransactionResponseListResult` 也会调 `GetRelatedTransferTransaction` 翻转成主腿视角返回（`api/transactions.go:3413-3415`）。`max_time`/`min_time` 单位是 **`transaction_time` 序列值**，SQL 为 `<=` / `>=` 闭区间（`transactions.go:3073-3081`），单页 `count` 上限 50
+- **`user` 表含敏感列**：`Password`（密码哈希）、`Salt`（盐）与 `LastLoginUnixTime`（`pkg/models/user.go:95-96,127`），镜像/导出需列白名单剔除
 
 ### 1.2 痛点与约束
 
 痛点：Mac 关机 / 不开 Tailscale / 手机无本地数据 → 记不了账；账本无异地备份。
 
-约束：零成本；已有七牛云 Kodo（S3 兼容，免费额度级）；单人使用；主设备安卓；Mac 会关机；上游迭代活跃需可持续合并。
+约束：零成本优先；已有七牛云 Kodo（S3 兼容，免费额度级）；单人使用；主设备安卓；Mac 会关机；上游迭代活跃需可持续合并。
 
 ---
 
@@ -157,42 +184,48 @@
 - G3：Mac 开机后 daemon 自动追平，网页版/统计/AI 功能照常
 - G4：官方后端与网页版零改动，`docker pull` 享受上游新功能
 - G5：账本数据、密钥永不进入 git / 公开 fork
-- G6（v2 新增）：**任何同步路径不得产生重复记账**；回放失败可见、可恢复
+- G6：**任何同步路径不得自动产生重复记账**（宁可把不确定结果转入人工确认，也绝不盲目自动重放 POST）；回放失败可见、可恢复
 
 ### 非目标
 
 - N1：iOS App（后续可加壳）
-- N2：多用户/家庭共享
-- N3：离线编辑/删除交易、离线新建账户/分类（P2/P3）
-- N4：离线复杂统计（**但首页概览必须本地聚合**，见 §6.4，v2 修正：否则飞行模式首页空白）
-- N5：附件图片离线上传**与离线查看**（P2；v8 修正：图片二进制不在本地 SQLite 且 `GET /pictures/*` 禁 API Token，P1 离线时已有图片同样看不了，离线降级显示占位文案、不发起图片请求、不出现破图报错）
-- N6（v2 新增）：离线创建 MODIFY_BALANCE（余额调整）流水——服务端对其有强约束（`transactions.go:2737-2769`），只允许在线操作
+- N2：多用户/家庭共享（协议字段预留 `deviceId` 与 `deviceId` 隔离校验，但 P1 验收按单人设备验证）
+- N3：**P1 手机端编辑/删除旧交易（无论在线离线都禁用，统一引导去网页版操作）**、离线新建账户/分类/标签（P2/P3）
+- N4：离线复杂统计（**但首页概览有数、隐藏卡片有文案**，见 §6.5）
+- N5：**P1 附件图片既不离线上传也不加载查看（无论在线离线都不请求 `/pictures/*`）**：图片二进制不在本地 SQLite、`GET /pictures/*` 禁 API Token，且图片由 `<img>` 按 `originalUrl` 直连不经 axios（`transaction.ts:1903-1909`）。P1 手机端不展示可请求的远程图片 URL，显示“附件图片请到网页版查看”静态文案/无图占位，不破图、不发图片请求
+- N6：**离线创建 MODIFY_BALANCE（余额调整）流水**，以及**任何早于账户既有 `MODIFY_BALANCE` 时间的普通交易静默补记**——服务端对其有强约束（`transactions.go:2737-2769`，含 `:2755-2769` 反向时间约束）；回放早于余额调整时间的离线账会确定性失败，只能由用户确认改时间或放弃
 
 ---
 
-## 3. 决策记录（v8 修订版）
+## 3. 决策记录（v11 修订版）
 
 | # | 决策 | 理由 | 放弃的替代 |
 |---|---|---|---|
-| D1 | 同步传输用 Joplin 模式（S3 中转，无服务器） | 七牛永远在线、零成本 | openGym 模式需在线服务器 |
-| D2 | P1 用**双 append-only 日志**；P2 才上 item-per-record + LWW | P1 只新增不改旧，冲突面≈0，协议复杂度塌缩（审核 §4） | P1 直接上 LWW/hlc/manifest（v1 方案，过度设计） |
-| D3 | 手机壳用 Capacitor | 外壳永久离线可用、原生存储不怕驱逐、sideload 免上架 | PWA（外壳依赖曾在线、存储可被清）；TWA |
-| D4 | 手机本地库用真 SQLite（@capacitor-community/sqlite） | 与服务端同构 | IndexedDB |
-| D5（v8 修正） | 余额永不参与同步，手机端**恒显示本地重算 = Σ全部未删流水（含 MODIFY_BALANCE、含未 ack 离线流水）**；服务端 balance 仅作只读对比，不一致时**仅告警提示人工核对**，不回切显示值 | 消灭余额冲突；避免“漂移时显示服务端值、重算时又跳回本地 Σ”的两套真值跳动（F5） | 同步 balance 字段；“漂移时以服务端 balance 显示”（v7，F5）；“期初余额+增量”（无期初列） |
-| D6 | daemon **写走 REST API**；接受"服务端重分配 ID"的后果，用**映射表 + re-key** 闭环 | 保留服务端全部业务规则；ID 问题可解（§7.3） | 直写 SQLite（需复刻业务规则，上游升级即碎） |
-| D7 | fork 只改前端 + 新增目录；后端用官方镜像 | 合并冲突面最小 | 全栈 fork |
-| D8（v6 修正） | daemon **读走 Online Backup API 快照**，并用**逐表按主键 diff**（本轮快照 vs 上轮快照，行内容哈希）生成 changes，替代 `UpdatedUnixTime > watermark` 扫描 | 后端所有软删都不 bump `updated_unix_time`（B1），时间戳扫描抓不到墓碑；秒级严格 `>` 还漏同秒写入；2.7MB / 7000 行量级下 diff 为毫秒级 | 直读（v1 错误假设 WAL）；改生产库为 WAL；读走 API 分页；**继续用时间戳扫描（v5，抓不到软删）** |
-| D9（新） | **幂等主键 = daemon 持久化回放账本**（deviceId+seq → serverId）；clientSessionId 仅作短期辅助 | clientSessionId 去重是开关控制+内存缓存+会过期，Mac 关机一周/容器重启后失效（本稿对审核的修正） | 以 clientSessionId 为主键（审核建议2，不可靠）；以客户端预生成 ID 去重（服务端不保留，A1） |
-| D10（新） | 开工先做**连通性 + ID 回放 spike**，再写正式代码 | 七牛 S3 签名版本/条件写资料冲突未实测（审核 B2）；ID/时间戳行为需实机确认 | 直接按文档假设开工（v1 的教训） |
-| D11（v8 修正） | 手机同步周期**先 acks 后 changes**；changes 行信封带 `table` / `recordId` / `op` / `origin?` / `replayRef?`；统一谓词 `isReplayPending(replayRef)` = 按 `replay_ref` 解析 `seq` 查本地 `outbox`，`status != 'acked'`（因 re-key 与置 acked 同事务提交，`status != 'acked'` ⟺ 未完成 re-key）；跳过条件：① `origin=="replay"` 且 `isReplayPending(replayRef)`（对**任何表**的行生效）；② `(table, recordId)` 已在 `deferred_replay` 且 `isReplayPending(deferred.replay_ref)`；其余一律参与合并 upsert | ① 防乱序重复；② 防"已跳过记录在 ack 前收到无标记编辑"（W2）；`replayRef` 覆盖全部行消除撞 PK（B3）；谓词统一可执行（F7） | v5 按单条 `local_id` 判断；模糊的“re-key 未完成”文字判定 |
-| D12（v3 新） | ack 回传**服务端最终 `transaction_time`**（转账含两腿） | 服务端同秒冲突会自动顺延时间（`transactions.go:2819-2820`），不回传则手机镜像与服务端错位、分页错乱（审核 R9） | ack 只带 ID 映射（v2） |
-| D13（v7 修正） | re-key 单事务：删本地临时 `tag_index` 行 → 插入 ack 带回的服务端完整行 → 改交易/notes 主键与时间 → 写 `id_map` + `outbox.status='acked'`，**不删 `deferred_replay` 行**；deferred 的清理统一交给紧随的**补应用事务**：遍历**全部剩余行**（不受条件②约束）→ 按 `batch_seq` 取最新 → GET 批次信封 → upsert → **同事务删该 deferred 行** | v6 在 re-key ⑤ 删 deferred，而 deferred 只存 `(table, recordId, batch_key, replay_ref)` 不存数据 → 乱序路径下服务端完整行永久补不回来（V7-1）；补应用与当轮 changes 合并去重避免版本回退（B4） | v6 的"re-key 删 deferred"（V7-1）；v5 逐行 UPDATE 主键（撞 PK） |
-| D14（v6 新） | daemon 整批 POST 完成后**统一做一次快照读回**（不要每笔各做一次），从快照按主腿 ID 读回 `RelatedId`（= 第二腿 server ID）、两腿 `transaction_time`、主腿下全部 `transaction_tag_index` **完整行**，再写账本并发 ack | 创建接口返回体不含这些字段（B2），只看 POST 响应填不出 ack 必填项 | 只用 POST 响应（v5） |
-| D15（v6 新） | ack 补发**账本驱动**：账本持久化完整 ack 响应体 + `confirmed` 标志；每轮用 LIST acks 结果判断对象是否仍在，缺失且未 confirm → 直接从账本重发 | outbox 对象回放后已删除、手机 `pushed` 行不再重传，"见 outbox 重传补发"链条断裂（M2） | 依赖 outbox 重传（v5） |
-| D16（v8 修正） | bootstrap 快照信封**内嵌 changes 游标**（`lastChangesKey` 与 `batchSeq`），手机 `last_changes_key` 与 `last_batch_seq` **只从快照读取初始化** | 快照时刻早于拉取时 LIST 到的最新 key，会漏掉中间增量（M3） | 拉取时记录当前最新 key（v5） |
-| D17（v8 新） | daemon **单实例 + 单 seq 原子认领**：cron/进程入口加 `flock`（非阻塞，拿不到锁本轮直接退出）；`in_flight` 以 `(device_id, seq)` 为主键、**原子 `INSERT` 认领**（冲突即跳过）；单进程内同 seq 上一 POST 未终结前不并发重发；outbox/acks key 用 **12 位零填充 seq** 且 LIST 后仍按**数值 seq 升序**处理 | 服务端 clientSessionId 去重是“查缓存→建账→写缓存”非原子流程且 `Get/SetSubmissionRemark` 无 mutex（`in_memory_duplicate_checker.go:30-43`），两个 daemon 或重叠请求会双穿并争抢 `batchSeq`（F1）；S3 LIST 字典序 `10 < 2`（F3） | 仅靠 clientSessionId 去重；只靠未加锁的内存缓存；依赖 LIST 字典序当 seq 顺序 |
-| D18（v8 新） | outbox `seq` 由 **`sync_state.max_issued_seq` 在同一事务内 +1 分配**（显式赋值给 INTEGER PK，不依赖重建后会重置的 AUTOINCREMENT）；daemon 有回放时把该设备账本最大 seq 写入固定 key `device_state/<deviceId>.json`；重建时 `max_issued_seq` 取本地备份值、`device_state.maxReplayedSeq`、保留 outbox 最大 seq **三者最大再加安全余量** | 防“全部已 ack 后丢库重建 → seq 从 1 重排 → 命中 daemon 旧账本 `(device_id, seq)` → 补发旧 ack 导致静默错配/丢账”（F2） | 依赖 `AUTOINCREMENT`（重建后重置）；只从未回放 outbox 恢复高水位（全 ack 场景失效） |
-| D19（v8 新） | **replay 打标无独立状态、纯由账本推导**：凡在该 seq 账本行 ID 集合内且该 seq `confirmed=false` 的行，进入 changes 批次即带 `origin:"replay"` + `replayRef`；`confirmed=true` 后不再打标 | 消除“已打标标志”与快照指纹在 V7-2 崩溃重发窗口不同步导致重发丢标记（F6）；窗口内即使有在线编辑，手机跳过+补应用也会拉到最新数据，不丢编辑 | 用一次性 `replay_marked` 布尔标志控制打标（v4–v7） |
+| D1 | 同步传输用 Joplin 模式（S3 中转，无服务器） | 七牛永远在线、免费额度内 | openGym 模式需在线服务器 |
+| D2 | P1 用**双 append-only 日志**（outbox + changes，配 acks/confirm 确认清理）；P2 才上 item-per-record + LWW | P1 手机只新增不改旧，冲突面小；`pending_batch` + `batchSeq` 保证 changes 链式有序 | P1 直接上全量 LWW/manifest |
+| D3 | 手机壳用 Capacitor（不设 `server.url`，资产打进 APK） | 外壳永久离线可用、原生存储不怕驱逐、sideload 免上架 | PWA；TWA |
+| D4 | 手机本地库用真 SQLite（`@capacitor-community/sqlite`） | 与服务端同构；本地事务完整支持 re-key/合并原子性 | IndexedDB |
+| D5（v11 精确化） | 手机端**恒显示本地重算 Σ**（按 §7.4 精确公式对 `deleted=0` 流水计算，含未 ack 本地临时流水）；本地 `account.balance` 列只保存 changes 同步来的**服务端 balance 作对照基准、不被本地覆盖**；漂移仅告警提示人工核对（引导回网页版），不回切显示值、不改写流水 | 消灭余额双真值跳变（F5），同时保留真实的服务端对照基准用于漂移检测；避免第二腿 `RelatedAccountAmount` 错算（N4） | 同步 balance 当显示值；漂移切服务端值；把本地 Σ 写回 `account.balance` 导致对照基准丢失 |
+| D6（v11 补充） | daemon **写走 REST API**（`POST /api/v1/transactions/add.json`，带 `Authorization: Bearer <API Token>` 与 `X-Timezone-Offset: <payload.utcOffset>`）；接受“服务端重分配 ID”并用映射表 + re-key 闭环 | 保留服务端全部业务规则；不带时区头必被拒（N1） | 直写 SQLite；漏带时区头直接 POST |
+| D7 | fork 只改前端 + 新增 `src/offline/`、`android-app/`、`sync-daemon/`；后端用官方镜像；前端老文件改动以 §6.4 表为界，读写路由尽量收口在 `src/lib/services.ts` 单一层 | 合并冲突面最小；本地适配器替换 store 内部散改，避免漏掉模板/详情/profile 等调用点 | 全栈 fork；每个 store 各自改 load |
+| D8（v11 强化） | daemon **读走 Online Backup API 快照**，用**逐表按主键比行内容哈希 diff**（含 `deleted` 列）生成 changes；**指纹状态由 `state.db.pending_batch` 事务性发件箱推进**（PUT 成功后在同事务提交 `hash_delta`），保证相邻批次构成无断链的 `S_{k-1}→S_k→S_{k+1}` | 后端软删不 bump `updated_unix_time`；旧指纹在 PUT 后未落库时若重 diff 新快照会产生 A→B→A 漏变更（修稿自查），发件箱同 key 同字节重发彻底消除 | 时间戳扫描；先落指纹再 PUT；旧指纹重 diff 跳号重发 |
+| D9（v11 精确化） | **幂等主键 = daemon 持久化回放账本 `replay_ledger`**（`(device_id, seq)` → 确定结论 `success`/`failed` + `ack_body` + 行 ID 集合 + `confirmed`）；`replay_ledger` 只存确定结论，未决请求只存 `in_flight`（`posting`/`unknown`），两表在 `state.db` 事务内迁移互斥 | clientSessionId 去重是开关 + 内存缓存 + 过期 + 建账后才写缓存，不能当幂等主键（D9 初心不变）；账本与 `in_flight` 互斥消除“账本已有但 `in_flight` 残留”歧义 | 以 clientSessionId 为主键；账本与 `in_flight` 跨事务双写 |
+| D10 | 开工先做**连通性 + 请求契约/时区头/业务错误状态码/备份快照 spike**，再写正式代码 | 七牛 S3 签名/条件写未实测；HTTP 时区头与 4xx/5xx 错误体行为须实测确认 | 直接假设开工 |
+| D11（v11 闭环） | 手机同步周期**先 acks 后 changes**；行信封 `origin` 可省略/`"replay"`/`"hold"`；统一谓词 **`isPendingRef(replayRef)`**（同时处理普通 `<deviceId>:<seq>` 与挂起 `hold:<deviceId>:<seq>`，均先校验 `refDeviceId == sync_state.device_id`、查不到本地 outbox 返回 false：普通 ref 返回 `status != 'acked'`，`hold:` 前缀返回 `status IN ('pending','pushed')`，伪代码见 §8.3）；跳过条件① `(origin=="replay" \|\| origin=="hold")` 且 `isPendingRef(replayRef)`、条件② `(table_name, recordId)` 在 `deferred_replay` 且 `isPendingRef(deferred.replay_ref)`；**补应用只处理 `!isPendingRef(r.replay_ref)` 的 deferred 行** | 条件①②防未 re-key/未核查时落库撞 PK/双账；补应用按本行 `replay_ref` 自身挂起状态过滤，既补得上已完成的遗留 deferred（V7-1），又绝不把仍 pending 的行提前落库（B1）；`deviceId` 校验防跨设备误命中（H2）；`hold:` 使归属未定候选在核查结束后立即释放不卡死 | v8“补应用全部剩余行不受条件②约束”（架空跳过）；只解析 `seq` 忽略 `deviceId`；候选行混用真 `origin:"replay"` 导致 `failed` 态误挂 |
+| D12 | 时间与数值一律以服务端最终值为准：ack 回传服务端最终 `transaction_time`（含两腿）及完整行，本地不得用自己推算的序号/时间覆盖 | 服务端同秒冲突自动顺延（`transactions.go:2787-2829`），且第二腿为 `main+1` | ack 只带 ID 映射 |
+| D13（v11 删插幂等） | 手机单事务 re-key：校验 `ack.localId` 匹配后，**删除本地 `transaction_id IN (X1,X2,Y1,Y2)` 的 tag_index 行与目标 `tag_index_id` 残留行、`transaction_id IN (X1,X2,Y1,Y2)` 的 notes 行、`transaction_id IN (X1,X2,Y1,Y2)` 交易行（含本地临时 `X1/X2`）** → **插入 ack 携带的两腿 `transaction` 完整行、`serverTagIndexes` 完整行、`serverNotes` 完整行（若有）** → 写 `id_map` + `outbox.status='acked'`、`server_id`/`related_server_id` 回填、`pending_confirm=1` → **不删 `deferred_replay`**；本地无 `X1`（重建路径）走同一套删插/upsert 落库逻辑；任一步失败整体回滚 | ack 直接带全量服务端行（D24），删后插零 PK 冲突且 `CreatedUnixTime`/`CreatedIp` 等字段当场写全；deferred 留作跳过窗口内更新的兜底合并，V7-1 不回归 | 逐行 `UPDATE` 主键（撞已存在 PK/非幂等）；re-key 删 deferred（V7-1） |
+| D14（v11 扩充载荷） | daemon 整批回放完成后**统一做一次 Backup 快照读回**，从快照读回：主腿 `Id` → 主腿 `transaction` 完整行、按 `RelatedId` 取第二腿 `transaction` 完整行、主腿下全部 `transaction_tag_index` **完整行**、`transaction_notes` **完整行**（若有）及行 ID 集合；写入账本后发 ack | 创建接口响应无第二腿 ID/`TagIndexId`/`Notes`；ack 带全量完整行使 re-key 与重建落库自给自足（方案乙） | 只看 POST 响应；逐笔各做一次快照 |
+| D15（v11 顺序闭环） | ack 补发**账本驱动**：`replay_ledger` 中 `confirmed=false` 的行（含 `success` 与确定性 `failed`）按每轮分页 LIST `acks/` 结果检查对应 key 是否在桶内，缺失则用账本存的 `ack_body` 重新 PUT；收到 `confirm/` 后按“**`state.db` 单事务置 `confirmed=true` → DELETE 对应 `acks` 对象 → DELETE 该 `confirm` 对象**”处理 | 不依赖 outbox 重传（M2）；先本地提交再删远端对象，崩溃重读 `confirm` 完全幂等；先删 `confirm` 再落库会丢确认 | 依赖 outbox 重传；先删 `confirm/` 后落库 |
+| D16（v11 快照同源） | bootstrap 快照由 daemon 在一轮正常 diff 发布完成（`pending_batch` 清空、指纹推进到 `S_now`）后，**直接用内存中同一份 `S_now`** 序列化生成，信封内嵌 `epoch`、当前已发布 `lastChangesKey` 与 `batchSeq`；手机 `epoch`、`last_batch_seq`、`last_changes_key` 只从快照信封初始化 | 新快照 B 绑旧游标 k 会在 A→B→A 或老设备游标上产生永久分叉（v10-B3）；同源快照 + 同轮游标使新旧手机都收敛 | 另做一次独立 Backup 再填“已发出最大 batchSeq”；手机取拉取时 LIST 最新 key |
+| D17 | daemon **单机单实例互斥 + 单 seq 原子认领**：入口 `flock` 非阻塞锁（拿不到立即退出）；回放候选按 `(deviceId, 数值seq)` 升序；认领前先查 `replay_ledger` 与 `in_flight`（命中均不 POST），未命中才原子 `INSERT in_flight(state='posting', ...)`（PK `(device_id, seq)`，冲突即跳过）；进程内同 seq 上一 POST 未终结前不并发重发；所有 S3 LIST **循环处理分页**，outbox/acks key 用 **12 位零填充 seq** 且 LIST 后仍按数值排序 | 服务端去重三步非原子且 `Get/Set` 无锁（F1）；LIST 字典序与分页截断（F3、N3）。注意：本决策只防 daemon 侧并发，跨进程遗留 POST 的不确定结果由 D22 `unknown` 兜底 | 仅靠 clientSessionId 去重；依赖 LIST 字典序与单页 1000 条 |
+| D18（v11 补强） | outbox `seq` 由 **`sync_state.max_issued_seq` 与插 outbox 同一事务 +1 显式分配**；daemon 有回放时在**删桶内 `outbox` 前**把账本最大已回放 seq 写到固定 key `device_state/<deviceId>.json`；重建时 `max_issued_seq` 取 `max(本地保留 max_issued_seq, device_state.maxReplayedSeq(404 按 0), 桶内未删 outbox 最大 seq/导回 outbox 最大 seq) + 安全余量(100)`；`replay_ledger` 与 `batchSeq` 高水位另有 `state.db` 备份与桶内 `daemon_state.json` 保护 | 防全 ack 后丢库 seq 复用撞账本（F2）；先写 `device_state` 再删 outbox 保证已删 seq ≤ `maxReplayedSeq`（N8） | 依赖 AUTOINCREMENT；删完 outbox 才写 `device_state`；固定余量硬扛大批次崩溃窗口 |
+| D19（v11 含 `hold` 挂起标） | **回放/挂起打标纯由 daemon 持久化状态推导并冻结进批次字节**：生成批次 `D` 时按行归属确定两类标记——① **确知归属该 seq 的行**（`replay_ledger` 中 `status='success'` 且 `confirmed=false` 行的 `row_ids`，以及 `in_flight.known_server_id` 非空的未落账请求在当前快照中对应的主腿/第二腿/`tag_index`/`notes` 行集合）→ 打 `origin:"replay"` + `replayRef:"<deviceId>:<seq>"`；② **`in_flight` 中 `state='unknown'` 且 `known_server_id` 为空的记录经快照查证的候选行集合**（归属未定）→ 打 `origin:"hold"` + `replayRef:"hold:<deviceId>:<seq>"`（优先命中①则不标②）；其余行（含 `account`）不打这两类标。`replay_ledger` 中 `confirmed=true` 或 `status='failed'` 的行不进①。打标随 `pending_batch.envelope_bytes` 持久化，重发 PUT 完全相同字节，天然不丢标 | 无独立打标布尔状态（F6）+ `pending_batch` 字节冻结；`known_server_id` 区分“已知就是这笔”与“候选未确认”，`hold:` 标防止 `unknown` 已落库候选在人工确认前同步到手机造成 X/Y 双账，又能在核查结论出来后立即释放不卡 deferred | 一次性 `replay_marked` 标志；重发按新时刻状态重算丢标；`unknown` 候选混入真 replay 标导致 `failed` 后永久卡 deferred |
+| **D20（v11 新）** | **daemon 回放结果三分法（`replay_ledger` 只收确定结论）**：POST 后按响应判定——① `success`：HTTP 200 且 JSON `success==true`；② `failed`：**仅 HTTP 4xx 且响应为合法 JSON 且含数字 `errorCode`**（含 401/403 鉴权配置错误与 400 业务拒绝，均发生在 `DoTransaction` 提交前，已回滚未落库）；③ `unknown`：**其余一切**（HTTP 5xx 含 500 JSON `errorCode`、非 JSON/HTML 代理错误页、超时、连接重置、进程崩溃遗留 `posting`）。`success`/`failed` 在同一 `state.db` 事务写 `replay_ledger` + 删 `in_flight`；`unknown` 在 `state.db` 事务把 `in_flight.state` 置 `'unknown'` | `DoTransaction` 对 `fn` 错误回滚（`database.go:59-62`），但 500 还可能来自 `Commit` 失败（`:64`）或代理层（原请求仍在跑/已提交），只有 4xx 能严格保证未进入提交阶段；模糊结果绝不误判失败去诱导重试 | 把 4xx/5xx 全部当确定性失败；把 500 业务错误自动重 POST |
+| **D21（v11 新）** | **daemon `state.db.pending_batch` 事务性发件箱（单未决批次串行推进）**：`diff(snapshot_row_hash, S_now)` 非空时，分配 `batchSeq = last_issued_batch_seq + 1`、生成 key `changes/<12位batchSeq>-<13位ms ts>.json` 与完整 `envelope_bytes`（含 `epoch`、`batchSeq`、打标行）及 `hash_delta`，在**一个 `state.db` 事务**内写 `pending_batch` 并更新 `last_issued_batch_seq`（提交后才网络 PUT）；随后 `PUT` 该 `object_key` 与该固定字节 → **PUT 成功后在同一 `state.db` 事务内应用 `hash_delta` 到 `snapshot_row_hash`、更新 `last_published_batch_seq`/`last_changes_key`、删除 `pending_batch`**。下一轮先处理遗留 `pending_batch`（用存好的同 key 同字节重 PUT 直到成功并走同一提交事务），**未清空 `pending_batch` 前绝不基于当前指纹发新 diff 批次** | 彻底消除“批次已发出但指纹未推进 → 旧指纹对新快照重 diff 漏掉回退值（A→B→A）”（修稿自查）；同 key 同字节覆盖幂等，连重号与跳号都不会产生；`batchSeq` 仍单调递增且允许因 `state.db` 灾备恢复跳号 | v8“先 PUT → 再更新指纹，崩溃后按旧指纹重 diff 新批次（跳号）” |
+| **D22（v11 新）** | **`unknown` 禁自动重 POST + 已知 ID 自动补账 + 候选只读查证人工确认 + `hold` 防双账**：`in_flight` 增 `known_server_id`（拿到 HTTP 200 立即落盘）。恢复时：① `known_server_id` 非空 → 凭快照 D14 读回直接写 `success` 账本删 `in_flight` 发 ack（归属已证，无需人工）；② `known_server_id` 为空的未决 `posting`（启动接管）与 `unknown` → 只用 Backup 快照在 `transaction_time` 宽窗口 `[(req_time_sec-5)*1000, (req_time_sec+5)*1000+999]`（辅以账户/金额/分类/comment/notes 与 `created_unix_time` 区间展示）只读查候选，存 `in_flight.candidate_json` 并给候选行打 **`origin:"hold"` + `replayRef:"hold:<dev>:<seq>"`** 供手机暂缓落库，**未人工确认前绝不发任何 POST、不自动绑候选**。人工指令：A“绑定已入账（选 serverId）”→ D14 读全字段写 `success` 账本删 `in_flight` 发 ack；B1“确认未入账，立即重放一次”（前再即时快照复查）或 B2“退回手机失败”（写 `failed` 账本带 `confirmed_not_created` + 发失败 ack） | G6 宁可人工确认不可自动重复；HTTP 200 + `known_server_id` 已足够证明该笔落库可安全自动补账；`hold:` 标让 `unknown` 候选不在手机造成临时 X/Y 双账，且核查结束立即释放 | `<300s` 内存去重自动重试；超时按字段唯一匹配自动补账本、未命中自动重放；`unknown` 期间候选无标直达手机 |
+| **D23（v11 新）** | **手机 `outbox` 失败处理闭环状态机**：本地状态流 `pending → pushed → (acked \| failed)`；**`abandoned` 只从 `failed` 进入**。手机 PUSH 只推 `status='pending'` 的行（同事务置 `pushed`）。**重试**（仅 `failed` 或本地编辑了 `pending` 草稿）：本地单事务将旧行标 `abandoned` 且 `pending_confirm=1`（走 `confirm.ignoredSeqs`），用 `max_issued_seq+1` 新建 `seq` 插入新 `outbox` 行（**沿用原 `local_id`/`related_local_id`**、新 `clientSessionId`、新 `payload`/`payload_hash`/`req_time_sec`），本地临时交易 `X1` 不重建（若改了时间则同步更新本地临时行 `transaction_time`）。**放弃**（仅 `failed`）：本地单事务删临时交易 `X1/X2`、其 `tag_index`/`notes` 临时行与对应 `id_map`，旧 `outbox` 行标 `abandoned` 且 `pending_confirm=1`（`ignoredSeqs`），重算余额。`unknown` 期间本地保持 `pushed` 显示“同步核查中”，禁重试/放弃 | 复用旧 `seq` 重推必撞 `replay_ledger` 被跳过空转（N5）；限制 `abandoned` 仅从 `failed` 进入彻底消除“放弃飞行中请求”竞态；`abandoned` 不参与正常重推 | 复用原 `seq` 改时间重推；放弃时保留本地临时行导致永久多账；`unknown` 直接放弃 |
+| **D24（v11 新）** | **ack 携带完整服务端行 + 手机 ack 应用入口幂等**：ack 载荷（§8.3）含 `status`、`localId`、`relatedLocalId`、成功时的 `serverTransaction`/`relatedServerTransaction`（完整行）/`serverNotes`（完整行或 null）/`serverTagIndexes`（完整行数组）与 `serverTransactionTime` 等，失败时的 `error`（含 `errorCode`/`message`/`before_balance_modification` 等原因标记）。手机按数值 `seq` 升序处理时**先查本地 `outbox`/`id_map`**：若 `outbox.status` 已是 `'acked'` 或 `'abandoned'`，或 `id_map` 已有相同 `local_id→server_id` 映射 → **跳过 re-key**，仅幂等确保 `pending_confirm=1` 后继续处理下一个 ack（不报错不阻塞后续 seq）；失败 ack 若本地已是 `'failed'`/`'abandoned'` 同样幂等跳过。每次 PUT `confirm` 成功后，在本地单事务把本次上报的 `pending_confirm` 清 0 | `confirm/` PUT 失败/崩溃导致 ack 重收是常态路径，非幂等 re-key 必二次撞 PK 并队头阻塞（N6）；ack 带全量行使 re-key 删插与重建落库统一（D13） | 每次 ack 无条件执行非幂等 `UPDATE` 主键；`confirm` 发送前失败不补发 |
+| **D25（v11 新）** | **S3 LIST 全分页 + key 规范 + `confirm/` 消费即删 + `manifest.epoch` 同步纪元**：所有 LIST（两端）均循环读取全部 `IsTruncated` 分页（`ContinuationToken`）。key 规范：outbox/acks 用 `<12位零填充seq>`、changes 用 `<12位零填充batchSeq>-<13位ms ts>`（**`batchSeq` 在前**），手机 PULL changes 用 `start-after = last_changes_key` 增量 LIST 并分页读完，按解析出的数值 `batchSeq` 升序处理。`manifest.json`、bootstrap、changes、outbox、acks、confirm 信封均带 `epoch`；`manifest.epoch` 正常恒为 1，仅在 daemon `state.db` 全毁需人工重建时由运维 +1。手机每轮同步 GET `manifest.json`（可用 `If-None-Match` 省流），若 `epoch != sync_state.epoch` 则执行 **epoch re-bootstrap**（§8.4.3），期间暂停自动 outbox 推送 | 单页 LIST 上限导致超 1000 key 静默停摆（N3）；key `<ts>` 在前无法可靠 `start-after`；`state.db` 全毁丢账本和 `batchSeq` 时若无纪元隔离，重推旧 outbox 会双账或旧 `batchSeq` 被手机过滤（N8） | 不处理 LIST 分页；`changes/<ts>-<batchSeq>`；`state.db` 重建后沿用 epoch=1 直接继续 |
 
 ---
 
@@ -204,15 +237,16 @@
 │  Capacitor 壳                │
 │  ├─ Vue/Framework7 前端(打进APK)│
 │  ├─ 本地 SQLite（全量镜像+离线新增）│
-│  └─ 同步引擎（S3 客户端）         │
+│  └─ 同步引擎（S3 客户端，全分页）   │
 └──────────┬──────────────────┘
            │ HTTPS (S3 兼容 API)
            ▼
 ┌─────────────────────────────┐      ┌──────────────────────────────┐
-│ 七牛云 Kodo 私有桶              │◄────►│ Mac sync-daemon               │
+│ 七牛云 Kodo 私有桶              │◄────►│ Mac sync-daemon（单机 flock）    │
 │ outbox/ changes/ acks/ …      │      │  读: Backup API 快照生产库      │
-│ 被动存储，无计算                │      │  写: REST API(localhost:8081)  │
-└─────────────────────────────┘      │  自有 state.db: 回放账本+游标    │
+│ 被动存储，无计算                │      │  写: REST API(localhost:8081，带时区头) │
+│                              │      │  自有 state.db: 回放账本+in_flight │
+└─────────────────────────────┘      │   +pending_batch 发件箱+行哈希指纹 │
                                      └──────────┬───────────────────┘
                                                 ▼
                                      ┌──────────────────────────────┐
@@ -240,11 +274,11 @@ flowchart LR
 flowchart LR
     A["安卓 App<br/>本地 SQLite"] <--> Q["七牛云"]
     Q <--> D["sync-daemon<br/>回放账本 state.db"]
-    D -- "写走 REST API<br/>读走 Backup 快照" --> S["官方后端 Docker<br/>零改动 · SQLite"]
+    D -- "写走 REST API(带时区头)<br/>读走 Backup 快照" --> S["官方后端 Docker<br/>零改动 · SQLite"]
     S --- W["网页版 / 统计 / AI(MCP)"]
 ```
 
-**一笔账的完整旅程（v2：含 ID 映射）**
+**一笔账的完整旅程（v11：含 `pending_batch` 与 ack 完整行 re-key）**
 
 ```mermaid
 sequenceDiagram
@@ -253,19 +287,22 @@ sequenceDiagram
     participant Q as 七牛云
     participant D as Mac daemon
     participant S as 官方后端
-    U->>P: 记一笔 → 本地临时ID(负数)落库，余额立即更新
-    Note over P: 出站恢复网络
-    P->>Q: PUT outbox/<deviceId>/<12位零填充seq>.json
+    U->>P: 记一笔 → 单事务分配负数临时ID落库 + outbox(seq 同事务分配)
+    Note over P: 恢复网络（P1 写入恒走本地+outbox，不直连后端）
+    P->>Q: PUT outbox/<deviceId>/<12位seq>.json → 本地置 pushed
     Note over Q: 数据已安全（Mac 不开机也不丢）
-    Note over D: 回家 Mac 开机
-    D->>Q: LIST outbox → 数值 seq 排序 → 查回放账本去重
-    D->>S: POST /transactions/add（服务端分配新ID）
-    D->>D: 回放账本记录 seq→serverId（持久化）
-    D->>Q: PUT acks/<deviceId>/<12位零填充seq>.json（含ID映射）
-    P->>Q: 拉 ack → 本地 re-key（临时ID→serverId）
-    D->>Q: 快照逐表 diff → PUT changes/ 日志
-    P->>Q: 拉 changes → 覆盖镜像（含网页版记的账）
-    S-->>U: 网页版 / 统计 / AI 查账均可见，三处一致
+    Note over D: Mac 开机，daemon 拿到 flock
+    D->>Q: 先处理 confirm/，再 LIST outbox/（全分页，按 deviceId+数值seq 排序）
+    D->>D: 查账本/in_flight 未命中 → INSERT in_flight 认领
+    D->>S: POST /api/v1/transactions/add.json（带 X-Timezone-Offset 与 clientSessionId）
+    D->>S: Backup 快照统一读回两腿完整行/tag_index/notes（D14）
+    D->>D: 单事务写 replay_ledger + 删 in_flight
+    D->>Q: PUT acks/<deviceId>/<12位seq>.json（带完整服务端行）→ 写 device_state → DELETE outbox
+    D->>Q: 快照 diff → 落 pending_batch → PUT changes/<batchSeq>-<ts>.json → 提交指纹删 pending_batch
+    P->>Q: 每轮先 GET manifest 核对 epoch，LIST acks 按数值 seq 升序应用
+    P->>P: 单事务删临时行+插 ack 完整行 re-key + outbox acked + pending_confirm=1（不删 deferred）
+    P->>Q: LIST changes（start-after=last_changes_key，全分页）→ 未跳行+!isPendingRef 的 deferred 合并落库
+    P->>Q: PUT confirm/（含 pending_confirm 的 ackedSeqs/ignoredSeqs）→ 成功后清 pending_confirm
 ```
 
 ---
@@ -275,54 +312,59 @@ sequenceDiagram
 ### P1 —— 出远门能记账（最小可用）
 
 范围：
-1. Capacitor 安卓壳 + 前端打包进 APK（SW 显式禁用）
-2. 本地 SQLite **全量**镜像（账户/分类/标签/**全部流水含 MODIFY_BALANCE**）
-3. 首次引导：daemon 全量快照上传七牛 → 手机拉取建库
-4. 离线新增交易（含转账；仅已镜像的账户/分类；**禁止 MODIFY_BALANCE**）
-5. **本地临时 ID + 回放后 re-key + 映射表**（A1 修复，P1 必做，不因协议简化而消失）
-6. 双 append-only 日志同步（§8）：手机推 outbox、拉 changes/acks；daemon 回放 + 增量推送
-7. 首页概览本地聚合（v2 新增，否则飞行模式首页空白）
-8. 鉴权/刷新链路整体绕开（§6.4）
+1. Capacitor 安卓壳 + 前端打包进 APK（SW 显式不注册）
+2. 本地 SQLite **全量**镜像（账户/分类/标签/标签组/模板/标签索引/备注/图片元信息/模板与本人 `user` 白名单列、**全部流水含 `MODIFY_BALANCE`**）
+3. 首次引导：daemon 导出内嵌同轮快照游标与 `epoch` 的 bootstrap → 手机扫码拉取建库
+4. 离线/在线**恒定**本地新增交易（收入/支出/转账；仅已镜像未删账户/分类；禁 `MODIFY_BALANCE`；禁图片上传）；**手机端编辑/删除旧记录在线离线一律禁用**
+5. **本地临时负数 ID（`transaction_id` 与 `tag_index_id` 分别事务内分配）+ 回放后 re-key + `id_map`**（P1 必做）
+6. 双 append-only 日志同步（§8）：手机推 outbox、拉 acks/changes；daemon 回放 + `pending_batch` 快照 diff 推 changes；S3 LIST 全分页；`confirm/` 消费即删
+7. 首页概览本地聚合与降级（§6.4、§6.5）
+8. 本地模式恒定启用 + 鉴权/刷新链路绕开 + `editable:false` 与适配器双重禁止编辑删除 + `services.ts` 单一路由层（§6.4）
 
-验收标准：
-- [ ] 飞行模式打开 App：全量账户/分类/流水/余额正确，**首页概览有数**
-- [ ] 飞行模式新增 3 笔收支 + 1 笔转账，本地余额立即正确
-- [ ] 恢复网络后 outbox 对象出现在七牛
-- [ ] Mac 开机后 daemon 回放成功，**手机本地 ID 完成 re-key，无重复记录**
-- [ ] 网页版可见上述 4 笔，余额与手机一致（含跨币种转账按 RelatedAccountAmount 计）
-- [ ] 网页版记 1 笔 → changes 日志 → 手机拉取后可见
-- [ ] **重复回放测试**：daemon 重放同一 outbox 对象不产生第二笔（回放账本去重）
-- [ ] **容器重启测试**：重启 ezbookkeeping 容器后回放仍不重复（验证不依赖内存去重）
-- [ ] **乱序注入测试**（v3，v5 扩展）：先应用 changes 再应用 acks，手机端不产生重复记录（R1）；**变体：已跳过的记录在 ack 到达前收到无 replay 标记的在线编辑版本，仍不产生 X/Y 并存**（W2）
-- [ ] **kill -9 恢复测试**（v3）：daemon 在 POST 成功后、写账本前被杀，恢复后不产生重复（R2）
-- [ ] **时间顺延对拍**（v3）：构造同秒多笔回放，手机侧最终 `transaction_time` 与服务端一致（R9）
-- [ ] **首页无报错卡片**（v3）：飞行模式下首页不出现报错卡片，被隐藏的卡片有明确文案（§6.5）
-- [ ] **回放记录后续编辑同步测试**（v4）：离线记账 → ack/re-key 完成 → 网页版编辑该笔 → 手机能收到该编辑（V1）
-- [ ] **无新账时 acks 清理测试**（v4）：ack 应用后不再记新账，acks 对象仍被清理（V2）
-- [ ] **顺延后崩溃恢复测试**（v4）：构造同秒冲突使服务端顺延时间，kill -9 后恢复不重放（V4）
-- [ ] **软删同步测试**（v6）：网页版删除交易 / 移除标签 → 手机同步软删且余额重算一致，无常驻告警（B1）
-- [ ] **带标签离线转账乱序测试**（v6）：changes 先于 ack 到达 → 第二腿与 `tag_index` / `notes` 行不提前落库，re-key 不撞 PK（B3）
-- [ ] **版本不回退回归**（v6）：deferred 期间到达含新编辑的批次 → 手机最终为新版本而非旧批次版本（B4）
-- [ ] **跨天回放崩溃恢复**（v6）：`in_flight` 超时恢复按 `req_time_sec` 命中，不重放（M1）
-- [ ] **乱序路径服务端字段补齐测试**（v7）：changes 先于 ack 到达并被跳过 → re-key 后 `transaction` 两腿与 `notes` 的 `CreatedUnixTime`/`UpdatedUnixTime`/`CreatedIp` 补齐，逐表 diff 为零（V7-1）
-- [ ] **daemon 并发互斥测试**（v8）：同时启动两个 daemon 进程（或上一轮未结束下一轮触发）→ 第二个拿不到 `flock` 直接退出，同一 `(device_id, seq)` 的 `in_flight` 原子 INSERT 只有一个成功，不产生双 POST / 双回放（F1）
-- [ ] **灾难重建后 seq 不复用测试**（v8）：先正常回放一批（含全部 ack 并清理 acks 后）再模拟手机丢库重建 → `max_issued_seq` 从 `device_state.maxReplayedSeq` 等恢复，新记账 seq 大于历史最大 seq，不命中旧账本（F2）
-- [ ] **outbox ≥10 笔数值序回放测试**（v8）：Mac 关机期间攒 ≥12 笔离线账，开机后严格按 `seq=1,2,…,12` 数值顺序回放（非 LIST 字典序的 1,10,11,12,2…），`batchSeq` 也无并发争抢（F3/F1）
-- [ ] **重发保留 replay 标记测试**（v8）：模拟 PUT changes 成功但 state.db 更新前崩溃 → 下一轮重发的新 changes 批次仍带相同 `origin:"replay"` + `replayRef`，手机未收到 ack 前仍跳过（F6）
-- [ ] **同秒槽位边界构造测试**（v8）：按服务端同秒槽位构造（对同一 `req_time_sec` 连续回放足够多笔普通交易/转账），验证触发 `ErrTooMuchTransactionInOneSecond` 或跳下一秒行为与 §7.5 口径一致（不是调本地序号）（F4）
-- [ ] **余额显示稳定测试**（v8）：人为制造服务端 balance 与本地 Σ 不一致 → 手机始终显示本地 Σ、仅出现告警提示，后续记账/拉 changes 不重算跳变（F5）
-- [ ] **离线图片降级测试**（v8）：含已有图片的交易在飞行模式下打开 → 不请求 `/pictures/*`，显示占位文案，无破图/报错卡片（F8）
-- [ ] 回放失败（如同秒写满 `ErrTooMuchTransactionInOneSecond`）时 outbox 标记 failed，App 内可见可重试（撞唯一索引会被服务端自动顺延，通常不失败）
-- [ ] 杀掉 App / 重启手机，本地数据完好
-- [ ] `git status` 不含任何数据/密钥文件
+验收标准（全部通过才算 P1 完成）：
+- [ ] 飞行模式打开 App（含**杀掉进程冷启动**）：全量账户/分类/流水/余额正确，**首页概览有数、无报错 toast、无未捕获 Promise rejection**
+- [ ] 飞行模式新增 3 笔收支 + 1 笔带标签有备注的转账，本地临时行/临时 tag_index/notes 写入正确，本地 Σ 余额立即正确；**本地 `account.balance` 列保持服务端值不被改写**
+- [ ] 同秒内连续离线新增或重启手机后再于同一秒新增，临时 `transaction_id` 与临时 `tag_index_id` 均不撞 PK
+- [ ] 恢复网络后 outbox 对象出现在七牛（12 位零填充 key），重推同 `pending` outbox 不产生服务端重复
+- [ ] Mac 开机后 daemon 带 `X-Timezone-Offset` 回放成功，**手机本地 ID 完成 re-key 且无重复记录**，`transaction.timezone_utc_offset` 与离线一致
+- [ ] 网页版可见上述 4 笔，余额与手机本地 Σ 一致（含跨币种转账与含非期初 `MODIFY_BALANCE` 的账户）
+- [ ] 网页版记 1 笔 → 快照 diff → changes → 手机拉取后可见；网页版删除交易/移除标签/改备注 → 手机同步软删与字段更新且余额一致（无时间戳扫描漏墓碑）
+- [ ] **重复回放测试**：daemon 重放同一 outbox 对象命中 `replay_ledger` 不产生第二笔
+- [ ] **`unknown` 禁自动重放测试（替代旧自动恢复承诺，v11 强化）**：
+  - (a) POST 成功后写账本前 `kill -9` 并**重启容器**（清空内存去重缓存）；
+  - (b) 服务端 handler 人为延迟响应时 `kill -9` daemon（旧服务端 goroutine 随后完成建账）；
+  - (c) `duplicate_submissions_interval = 0`（去重关闭）；
+  - (d) 同秒冲突使服务端顺延（含跳到下一秒 `+1000`）后崩溃；
+  - 四种情况下恢复后断言 daemon **0 次自动重 POST**、无重复交易；人工在核查界面选定 serverId 后补账本发 ack 且手机 re-key 成功；另测人工确认“未入账”后触发一次重放成功闭环
+- [ ] **`state.db` 两表互斥与账本优先测试**：模拟 `replay_ledger` 已提交成功但 `in_flight` 异常残留 → 恢复直接按账本清 `in_flight`、只补 ack、不 POST
+- [ ] **乱序注入测试（v11 核心回归）**：先应用 changes 再应用 acks → 本地**只有临时 `X1/X2`、无 `Y1/Y2`、deferred 保留**；**变体 W2**：被跳过记录在 ack 前收到批次 M 的后续在线编辑（无 replay 标记或带旧 replay 标记）→ 条件②跳过并仅更新 deferred 的 `batch_key`/`batch_seq`（保留原 `replay_ref`），不产生 X/Y 并存；**变体“ack 跨 3 个周期未到”**：deferred 持续保留且 `batch_seq` 跟随包含该行的最新批次刷新，直到 ack 到后才落库删 deferred
+- [ ] **多设备 replay 隔离测试**：A、B 都有 `seq=1`（A 的 `seq=1` 分别为 `pending`/`failed`/`acked`），B 的行带 `origin:"replay"` 与 `replayRef="B:1"` 到 A → A 的 `isPendingRef` 恒 false、正常 upsert B 的行；本机 `outbox` 无对应 seq 时返回 false
+- [ ] **时间顺延对拍**：构造同秒多笔回放，手机侧最终 `transaction_time` 与标签索引时间与服务端一致
+- [ ] **带标签离线转账乱序完整字段测试**：re-key 后两腿 `CreatedUnixTime`/`UpdatedUnixTime`/`CreatedIp`/`ScheduledCreated`、`tag_index` 完整列与 `notes` 与服务端一致，逐表 diff 为零，re-key 不撞 PK
+- [ ] **版本不回退回归**：deferred 期间到达更新批次 M、补应用期间又有更新批次 M2 → 手机最终为 `batch_seq` 最大者对应版本；`deferred` 的 `batch_key` 永远指向**实际包含该行**的批次
+- [ ] **首页降级与图片/图标降级测试**：飞行模式下首页不出现报错卡片/toast，被隐藏卡片有文案；含图片流水与使用自定义图标的账户/分类冷启动 → **0 次 `/pictures/*` 与自定义图标远程请求、无破图**；`getAllUserCustomIcons` 返回空列表回退默认图标；列表编辑/删除入口因 `editable:false` 不显示，强行调 `modifyTransaction`/`deleteTransaction` 被适配器拒绝且不直连后端
+- [ ] **离线期间发生 `MODIFY_BALANCE` 测试**：离线记账后网页版做更晚时间的余额调整 → 回放不盲目 POST，预检/400 返回明确原因码 `before_balance_modification` → 用户在 App 确认改到调整时间之后并用新 `seq` 重试 → 成功入账无重复；或选放弃 → 本地临时行清除、余额回落、daemon 不再补发旧 ack
+- [ ] **失败重试/放弃闭环测试**：分类被删导致 4xx 确定性 `failed` → 重试生成新 `seq` 沿用原 `local_id`、旧行 `abandoned`、旧迟到 ack 被忽略、最终服务端仅一笔；放弃清理临时行且桶内残留 `outbox` 被清理
+- [ ] **ack 重收幂等与 `confirm` 崩溃恢复测试**：手机 re-key 成功后阻断 `PUT confirm/` → 下轮重收同一 ack 不二次 re-key 不报错、后续更大 `seq` 的 ack 照常应用、`confirm` 补发成功后桶内 ack 清空；daemon 侧模拟“提交 `confirmed=true` 后、删 `confirm/` 前崩溃” → 恢复后幂等重处理，不丢确认不重复建账
+- [ ] **确定性失败与 `unknown` 分界测试**：4xx 业务拒绝（含 `ErrTooMuch`、参数/分类错误）直接进 `failed`；HTTP 500 `ErrOperationFailed`、502 HTML、响应超时一律进 `unknown` 而不写 `failed` 账本、不自动重 POST
+- [ ] **daemon 并发互斥测试**：同时启动两个 daemon → 第二个拿不到 `flock` 立即退出；同 seq 原子 INSERT `in_flight` 只有一个成功
+- [ ] **灾难重建 seq 不复用测试**：正常回放一批并全 ack/清理 acks 后模拟手机丢库重建 → `max_issued_seq` 从 `device_state` 等恢复加余量，新 `seq` 大于历史最大值，不命中旧账本
+- [ ] **数值序回放与 >1000 LIST 分页测试**：Mac 关机攒 ≥12 笔离线账严格按 `seq=1..12` 回放；测试桶预置 **>1000 个 changes 对象与 >1000 个 `confirm` 对象**（分页大小 1000）→ 手机用 `start-after` 分页无遗漏追到最新，daemon 分页处理 `confirm/` 无遗漏且处理完桶内 `confirm/` 清空
+- [ ] **`pending_batch` 崩溃窗口 A→B→A 测试**：构造批次 k（含行 `r` 从 A 改为 B）已 PUT 成功、尚未提交指纹时 `kill -9` daemon → 重启前把 `r` 从 B 改回 A → daemon 恢复后先重 PUT 完全相同的批次 k，随后基于 `S_k` diff 出新批次 `k+1`（含 `r: B→A`）→ 手机先收到 B 再收到 A，最终为 A（若直接由批次 `k+1` 修正也一致）
+- [ ] **bootstrap 同源游标测试（A→B→A）**：生成 bootstrap 期间与之后发生 A→B→A → 新 bootstrap 导入的手机与游标 `< k` 的旧手机同步后均与服务端一致
+- [ ] **`daemon` `state.db` 全毁 `epoch` 恢复测试**：备份/重建 `state.db` 并按运维流程递增 `manifest.epoch`、重发 bootstrap → 各手机 GET `manifest` 发现 `epoch` 变化进入 re-bootstrap 对齐镜像，旧未确认 outbox 不自动重推而进入人工核对清单，新 `batchSeq` 大于所有旧 `last_batch_seq`
+- [ ] **同秒槽位边界构造测试**：按服务端物理行槽位（**含已软删行**，不能靠软删腾槽）构造：普通交易占满至 `+998` 后报 `ErrTooMuchTransactionInOneSecond`(400)；主腿落 `+998` + 转账第二腿落 `+999` 同秒成功；`+999` 已占时主腿跳下一秒 `+0`（若下一秒 `+0` 或 `+1` 撞行则报 500 → 进 `unknown` 核查，不盲目重放）
+- [ ] **余额显示稳定与公式对拍**：含非期初 `MODIFY_BALANCE`（`Amount ≠ RelatedAccountAmount`）与跨币种转账下本地 Σ 与网页版一致；人为制造服务端 balance 与本地 Σ 不一致 → 手机恒显示本地 Σ、只告警不跳变，且 `account.balance` 列仍保留服务端原值可对比
+- [ ] 无新账/无新确认时不产生空 `confirm` PUT；有 ack 待确认时即使之后不再记新账 `confirm` 也会补发且 acks 被清理
+- [ ] 杀掉 App / 重启手机本地数据完好；`git status` 不含任何数据/密钥文件；`user` 快照/bootstrap/changes 的 `data` 中不含 `password`/`salt`
 
 ### P2 —— 完整闭环
 
-- 协议升级 item-per-record + LWW + 墓碑（v1 §8 方案保留为 P2 蓝图，见 §8.6）
+- 协议升级 item-per-record + LWW + 墓碑（§8.6 蓝图）
 - 离线编辑/删除；冲突副本（conflict_copy）
-- 图片附件路径（需绕开 API Token 限制，见 §15）
+- 图片附件路径（绕开 API Token 限制，见 §15；自定义图标如启用另行镜像或打包）
 - daemon launchd 常驻 + 同步状态页完善 + 指数退避
-- changes 日志压缩（compaction → 定期全量快照）
+- changes 日志压缩（compaction → 定期全量快照；**compaction 前必须确保所有在线设备无未补应用的 deferred，或以压缩点物化快照游标推进，绝不删除仍被 deferred `batch_key` 引用的批次**，见 §8.3）
 
 ### P3 —— 体验完善
 
@@ -341,117 +383,176 @@ android-app/                    # Capacitor 工程根
 ├─ package.json                 # 独立依赖
 └─ scripts/                     # build-assets.sh / make-apk.sh
 src/offline/                    # 离线数据层 + 同步引擎
-├─ db/                          # SQLite 封装、建表、迁移（PRAGMA user_version）
-├─ repo/                        # 本地仓储 + 首页概览聚合
-├─ sync/                        # S3 客户端、日志协议、re-key
-├─ adapter/                     # services.ts 本地模式适配器
-└─ outbox/                      # 离线写入队列
-sync-daemon/                    # Mac 守护进程（Go）+ state.db（回放账本，不入 git）
+├─ db/                          # SQLite 封装、建表、迁移（PRAGMA user_version）、int64 绑定与列名映射
+├─ repo/                        # 本地仓储 + VO 组装 + 首页概览聚合 + Σ 余额计算
+├─ sync/                        # S3 客户端（全分页 LIST）、日志协议、re-key、deferred 合并补应用、re-bootstrap
+├─ adapter/                     # services.ts 本地模式路由适配器（把 services 请求/响应映射到 repo）
+└─ outbox/                      # 离线写入事务、重试/放弃状态机、临时负数 ID 分配
+sync-daemon/                    # Mac 守护进程（Go）+ state.db（回放账本等，不入 git，定期备份私有桶）
 ```
 
 ### 6.2 关键配置与插件
 
 - `appId: dev.yohan.ezbookkeeping`；`webDir: www`；**不设 server.url**（资产打进 APK）；`allowMixedContent: false`
 - 插件：`@capacitor-community/sqlite`、`@capacitor/preferences`、`@capacitor/network`、`@capacitor/app`、`@capacitor/filesystem`、Keystore 封装（secure-storage）
-- **SW 在 Capacitor 内显式禁用**（v2 新增）：移动端 SW 由 Framework7 注册（`src/MobileApp.vue:68-71`），offline 构建变体不注册；precache 本就排除 html/js/css（`vite.config.ts:343-355`），壳内不需要 SW
+- **SW 在 Capacitor 内显式不注册**（`EBK_OFFLINE=1` 构建变体）：移动端 SW 由 Framework7 配置注册（`src/MobileApp.vue:68-71`），offline 变体置空/禁用；precache 本就排除 html/js/css（`vite.config.ts:343-355`），壳内不需要 SW（`cache.ts:301-329` 的 SW 缓存更新函数在无 SW controller 时自身有判断跳过，已核实安全）
 
 ### 6.3 构建流水线
 
 ```
-npm run build → build-assets.sh 拷移动端产物入 www/
-  （含 server_settings.js 静态兜底文件，v1 已提，保留）
+npm run build（EBK_OFFLINE=1）→ build-assets.sh 拷移动端产物入 www/
+  （含 server_settings.js 静态兜底文件）
 → npx cap sync android → gradlew assembleRelease（自签 keystore）→ sideload
 ```
 
 keystore 放仓库外或本地忽略，异地备份（七牛另一私有桶）；丢失无法覆盖升级。
 
-### 6.4 前端侵入点（v2 扩充版）
+### 6.4 前端侵入点与本地路由边界（v11 单一路由层）
 
-| 文件 | 改动 |
+**架构原则（写死）**：P1 手机壳内**本地模式恒定启用（无论在线离线）**。以 **`src/lib/services.ts` 作为唯一本地路由拦截层**——凡本地模式下需离线可用的 `services.*` 方法都在 `services.ts` 内改调 `src/offline/adapter`（内部 `await dbReady` 后再访问本地 SQLite，保证冷启动首页并发 `init()` 不会抢跑），返回符合 `ApiResponsePromise<T>`（`Promise<AxiosResponse<ApiResponse<T>>>`，`services.ts:243`）形状的 Promise（resolve `{ data: { success: true, result: ... } }`，业务拒绝 reject `{ message, response: { data: { success: false, errorCode, errorMessage: message } }, processed: false }`）。store 层默认不改 load 内部，避免双层路由各拦一半。
+
+| 文件 | 改动（P1 限定在此表内） |
 |---|---|
-| `src/lib/services.ts` | **P1 手机壳内本地模式恒定启用（无论在线离线）**：所有交易读走 repo、写走“本地库 + outbox”（**不存在在线直连后端写交易的分支**，避免绕过临时 ID/re-key/回放账本，F8）；**本地模式整体绕开鉴权链路**：响应拦截器遇鉴权错误码会清 token + `location.reload()`（`:285-318`，清态在 `:300-315`），token 刷新阻塞队列（`:394-425`）在本地模式短路，否则界面被反复重载；图片请求在本地离线时直接返回空/占位，不请求 `/pictures/*` |
-| `src/stores/transaction.ts` | `loadTransactions`（`:1002-1100`）与 `loadMonthlyAllTransactions`（`:1102-1183`）无缓存短路、分页依赖 `nextTimeSequenceId`（`:1060`）——本地仓储必须**复刻分页语义** |
-| `src/stores/account.ts` 等 | 有内存缓存短路骨架（`:910-914`），改 load 内部即可 |
-| `src/stores/overview.ts`（新增侵入点） | 首页概览原为服务端聚合（`services.ts:589-690`），共 7 类接口；离线逐项降级策略见 **§6.5** |
-| `src/MobileApp.vue` | 启动初始化本地库、网络监听、同步触发；离线跳过 refreshToken（`:234-267`）；不注册 SW |
-| `vite.config.ts` | offline 构建变体（`EBK_OFFLINE=1`）；PWA 配置在 `:297-361` |
-| `src/lib/userstate.ts` | 离线"已登录"判定走本地设备凭据 |
+| `src/lib/services.ts`（唯一核心适配点） | ① 本地模式路由表拦截下列读/写方法到 `src/offline/adapter`（注意入参是**前端 JS camelCase 对象**而非 HTTP query snake_case，契约见 §7.1.1）：`getAllAccounts`（及账户相关查询）、`getAllTransactionCategories`、`getAllTransactionTags`、`getAllTransactionTagGroups`（`loadAllTags` 链式先后调用这两个，`transactionTag.ts:361,377`）、`getAllTransactionTemplates`（`transactionTemplate.ts:102` 调 `services.ts:888`，参数 `{templateType, scheduledStatus?}`）、`getTransactionTemplate`（单条模板查询，`transactionTemplate.ts:216` 调，供 `EditPage` 模板详情/编辑模板页读取本地模板；写模板仍拒绝）、`getTransactions`、`getAllTransactionsByMonth`、`getTransaction`（`transaction.ts:1231` 详情/编辑页加载，`services.ts:691`）、§6.5 概览中走本地的 5 个方法、`getProfile`（`services.ts:456`）、`getAllUserCustomIcons`（P1 **直接返回成功空列表**，结构含 `items: []` 与未来 `expiresAt`，对齐 `userCustomIcon.ts:71-91` 读取字段）、`addTransaction`（走本地单事务写库 + outbox，返回本地临时行的 `TransactionInfoResponse`，见 §7.1.1；`saveTransaction(isEdit=false)` 无论手工新建还是“从模板新建”都走此方法，因此模板新建在 P1 可用）；被禁用的离线旧记录写方法 `modifyTransaction`、`deleteTransaction`、批量改/删、`addTransactionBatch`、`uploadTransactionPicture`、`removeUnusedTransactionPicture`、`updateProfile` 等在本地模式**显式 reject 提示“P1 离线版请到网页版操作”（或 profile 本地提示），绝不直连后端**；汇率等只读非镜像接口失败由调用方原有 `silent`/catch 处理（`exchangeRates.ts:175` 已用 `silent:true`）。② 响应错误拦截器（`:285-318`）在本地模式对鉴权错误码（`:303-310`）不清 token、不 `location.reload()`。③ 请求拦截器的 token 刷新阻塞队列（`:394-425`）与请求头注入在本地适配路径短路（本地适配直接 Promise 链返回，不经网络 axios） |
+| `src/stores/transaction.ts`（核对项，默认零改动） | `loadTransactions`（`:1002-1100`）与 `loadMonthlyAllTransactions`（`:1102-1183`）无缓存短路、分页依赖 `nextTimeSequenceId`（`:1060`）——其请求参数（`max_time`/`min_time`/`page`/`count`/`account_ids`/`type` 等）全部由 `services.ts` 拦截映射到本地 repo，本地 repo 复刻服务端分页语义（§7.1.1）返回 `{ items, nextTimeSequenceId }`；`addTransaction`（`:1276-1317`）调 `services.addTransaction` 后走 `Transaction.of(data.result)` 与失效标记，适配器契约对齐即**无需改本文件**。图片 URL 兜底由 repo **省略 `pictures`** 实现（`:360` 条件赋值不触发），`getTransactionPictureUrl`（`:1903-1909`）拿不到 `originalUrl` 自然返回 `undefined`；仅当联调发现个别 store 参数未在 `services.ts` 层覆盖时，才最小改 `loadTransactions`/`loadMonthlyAllTransactions` 并在此说明 |
+| `src/stores/overview.ts`（最小定点改动） | 7 类服务端聚合接口中 5 个（`overview.ts:385,433,634,744,815`）由 `services.ts` 路由到本地 repo；两个复杂统计卡片 `getTransactionStatistics`（`:500`）与 `getTransactionStatisticsAssetTrends`（`:550`）按 §6.5 在 `overview.ts` 对应加载方法开头本地模式短路 resolve 并隐藏/显示“回家看网页版”占位，避免空数据卡片报错 |
+| `src/MobileApp.vue` | 启动先触发本地 SQLite 初始化（把 `dbReady` Promise 存入 `src/offline/db` 供 `services.ts` 适配层 `await`），初始化网络监听与同步引擎、启动首同步；本地模式跳过 `refreshTokenAndRevokeOldToken`（`:234-267` 整段 token 刷新及依赖它的登录后拉取，改由本地模式初始化直接读本地 `user` 设置语言/颜色）；不注册 SW（`:68-71` offline 配置置空） |
+| `src/lib/userstate.ts` | 本地模式持久化一个本地设备会话标记（配置二维码导入时写入，含 `deviceId` 与本地凭据标识），使 `isUserLogined()`（`:41-43`）、`isUserUnlocked()`（`:45-55`）与 `getCurrentUserInfo` 在本地模式一致返回“已登录”本地会话（不依赖后端 NORMAL token 有效性；`isUserUnlocked` 在应用锁关闭时恒 true）。导入配置时同步写入本地 `user` 基础偏好缓存供 `userStore` 读取 |
+| `vite.config.ts` | offline 构建变体（`EBK_OFFLINE=1`），控制 SW 配置与本地模式编译常量；PWA 配置在 `:297-361` |
 
-纪律不变：除上表外不改老文件；新逻辑全进 `src/offline/`。全仓无 `navigator.onLine` 监听（审核核实），网络感知由 Capacitor Network 插件提供。
+**纪律**：除上表外不改老文件（后端 `pkg/`、`cmd/` 零改动）；新逻辑全进 `src/offline/`。网络感知用 `@capacitor/network`（全仓无 `navigator.onLine` 监听，但本地模式同步循环本身按“能否连上七牛 S3”驱动，连不上就退避下轮，不需要靠 `navigator.onLine` 决定是否本地记账）。
 
-### 6.5 首页概览离线降级策略（v3 新增，审核 R6）
+### 6.5 首页概览与本地聚合降级策略（v11 收口）
 
-`src/stores/overview.ts:71` 引入 services，共调用 7 类聚合接口；离线必须逐项定策略，否则首页部分卡片直接报错：
+`src/stores/overview.ts:71` 引入 services，共 7 个聚合/列表调用点；在 `services.ts` 适配层按如下策略路由到 `src/offline/repo` 或本地降级返回，确保飞行模式与本地模式冷启动**不出现报错卡片/toast、首页有数**：
 
-| 接口 | 调用点 | 离线策略 |
+| 接口（`services.ts` 方法） | 调用点 | 本地模式策略（在线离线一致，保证口径稳定） |
 |---|---|---|
-| `getTransactionAmounts` | `overview.ts:385` | 本地聚合（Σ流水，§7.4） |
-| `getUnreconciledTransactionCounts` | `:433` | 本地按 `lastReconciledTime` 计算；无对账数据时隐藏卡片 |
-| `getTransactionStatistics` | `:500` | P1 不做 → 隐藏卡片 + 文案"回家看网页版" |
-| `getTransactionStatisticsAssetTrends` | `:550` | P1 不做 → 隐藏卡片 |
-| `getTransactions` | `:634` | 走本地仓储（复用 §7 分页语义） |
-| `getAllTransactionsByMonth` | `:744` | 走本地仓储 |
-| `getTransactionDailyAmounts` | `:815` | 本地聚合 |
+| `getTransactionAmounts` | `overview.ts:385` | 本地按 §7.4 Σ 规则与请求的时间段/账户/分类/标签过滤聚合 |
+| `getUnreconciledTransactionCounts` | `:433` | 本地按账户 `last_reconciled_time` 与流水 `transaction_time` 计算；无对账数据或不可算时返回 0 并由页面隐藏/显示 0（验收以无报错卡片为准） |
+| `getTransactionStatistics` | `:500` | P1 不做复杂统计 → **在 `overview.ts:500` 所属加载方法开头对本地模式直接短路返回已 resolve Promise（不发请求、不置 loading 错误），并将该卡片隐藏/显示固定占位文案“回家看网页版”**（属 §6.4 表内允许的 `overview.ts` 最小适配） |
+| `getTransactionStatisticsAssetTrends` | `:550` | P1 不做 → 同上：在 `overview.ts:550` 所属加载方法开头本地模式短路 resolve 并隐藏/占位该卡片，杜绝空数据触发卡片报错 |
+| `getTransactions` | `:634` | 走本地 repo（复用 §7.1.1 分页与 `TransactionInfoResponse` 组装语义） |
+| `getAllTransactionsByMonth` | `:744` | 走本地 repo（按月范围 `transaction_time` 查询，时区口径对齐前端传入参数） |
+| `getTransactionDailyAmounts` | `:815` | 本地按日聚合（Σ 口径同 §7.4） |
 
-P1 验收要求：飞行模式下首页**不出现报错卡片**，被隐藏的卡片需有明确文案。交易详情/列表中的图片附件在离线时统一显示占位文案（不请求 `GET /pictures/*`，N5 / F8）。
+**附件图片与自定义图标在本地模式的统一表现**：
+- 附件图片：本地 repo 返回的 `TransactionInfoResponse` **一律省略 `pictures` 字段**（`src/models/transaction.ts:360` 仅在 `transactionResponse.pictures` 存在时才填充 `_pictures`），前端图片列表为空 → 不渲染远程 `<img>`、不请求 `/pictures/*`；P1 在交易详情页或同步状态页放固定提示“离线版不显示附件图片，请到网页版查看”（P1 验收只强制“不发请求、无破图、无报错卡片”）。
+- 自定义图标：`user_custom_icon` 表不镜像；`getAllUserCustomIcons` 在本地适配层直接 resolve 成功空列表（`items: []` + 未来 `expiresAt`），使 `allCustomIcons` 为空、`getUserCustomIconUrl` 返回 `undefined`，`ItemIcon.vue`（`:2-6`）自然走 `v-else-if` 默认 `f7-icon` 回退——`ItemIconBase.ts:160` 的调用正常 resolve，不产生未捕获 rejection，不发起远程图标请求、不出破图。
 
 ---
 
 ## 7. 本地数据层
 
-### 7.1 表结构镜像
+### 7.1 表结构镜像与 `data` 编码规范（v11 精确化）
 
-- 镜像核心表（以 `pkg/models/*.go` XORM 定义为准）：`user`（仅本人）、`account`、`transaction`、`transaction_category`、`transaction_tag`、`transaction_tag_group`、`transaction_tag_index`、`transaction_template`、`transaction_notes`、`transaction_picture_info`
-- **本地不建服务端唯一索引**（v3，审核 R3）：`transaction` 的 `UNIQUE(uid, transaction_time)`（`pkg/models/transaction.go:129,134`）在本地改为**普通索引**，否则离线同秒多笔或转账两腿会本地写入失败
-- **必须全量镜像流水，含 MODIFY_BALANCE**（期初余额就在其中）；不做"最近 N 笔"分层
-- int64 ID 在 JS 侧一律字符串（雪花级 ID > 2^53）；SQLite 列 INTEGER
-- 本地 schema 版本：`PRAGMA user_version` + 顺序迁移器（**仅本地库适用**，服务端无版本表，见 §12）
+- 镜像核心 10 表（主键列严格以 `xorm:"PK"` 字段的 snake_case 为准，`recordId` 一律为该行主键的**十进制字符串**）：
 
-### 7.2 本地新增表
+  | `table_name` | PK Go 字段（证据） | PK 列名（`recordId` 取值列） | 备注 |
+  |---|---|---|---|
+  | `user` | `Uid`（`user.go:91`） | `uid` | 仅本人一行；**列白名单导出，剔除 `password`/`salt`/`last_login_unix_time`** |
+  | `account` | `AccountId`（`account.go:77`） | `account_id` | `extend` 按 §8.2 字符串编码 |
+  | `transaction` | `TransactionId`（`transaction.go:128`） | `transaction_id` | 本地 PK 仍为 `transaction_id`，**不建 `UNIQUE(uid, transaction_time)`**，改为普通索引（R3） |
+  | `transaction_category` | `CategoryId`（`transaction_category.go:20`） | `category_id` | |
+  | `transaction_tag` | `TagId`（`transaction_tag.go:5`） | `tag_id` | |
+  | `transaction_tag_group` | `TagGroupId`（`transaction_tag_group.go:5`） | `tag_group_id` | |
+  | `transaction_tag_index` | `TagIndexId`（`transaction_tag_index.go:5`） | `tag_index_id` | 本地临时 tag_index 行用负数临时 `tag_index_id` |
+  | `transaction_template` | `TemplateId`（`transaction_template.go:43`） | `template_id` | 供 `loadAllNormalTemplates` 本地读取 |
+  | `transaction_notes` | `TransactionId`（`transaction_notes.go:9`） | `transaction_id` | `content` 按 UTF-8 字符串编码 |
+  | `transaction_picture_info` | `PictureId`（`transaction_picture_info.go:15`） | `picture_id` | 注意 PK 是 `picture_id` 不是 `transaction_id`（一笔可多张图）；P1 只镜像元数据不加载图片 |
+
+- **必须全量镜像流水（含 `MODIFY_BALANCE` 与软删墓碑行）**：期初余额就在 `MODIFY_BALANCE` 里；软删行同步进本地 `deleted=1` 供查询/聚合过滤，不做“最近 N 笔”分层
+- **int64 ID 处理（防 >2^53 精度丢失）**：
+  - JS 侧 ID 一律用**十进制字符串**（服务端 UUID 为 63bit 正数，远大于 `Number.MAX_SAFE_INTEGER = 2^53-1`）；
+  - SQLite 列类型 `INTEGER`；给 `@capacitor-community/sqlite` 传参数绑定时，ID 列传**十进制字符串**（依赖 SQLite INTEGER affinity 精确转 64 位整数，禁止先转 JS `Number`），读出 ID 后用字符串/Integer 模式转成字符串处理（插件若返回 number 需用其支持的 string 返回模式或 SQL `CAST(transaction_id AS TEXT)` 读取，实施任务 4 统一封装在 `src/offline/db` 内，禁止散在各处直接 `Number(id)`）；
+  - 非 ID 的 `amount`/`related_account_amount`（最大 `±999999999999999 < 2^53`）与 `transaction_time`/Unix 时间戳可安全用 JS number
+- 本地 schema 版本：`PRAGMA user_version` + 顺序迁移器（仅本地库适用，服务端无版本表见 §12）；服务端列变化按 §12 列白名单/存在性探测治理
+
+### 7.1.1 本地 repo → `TransactionInfoResponse` 与分页契约（v11 新增）
+
+`services.ts` 适配器把本地 SQLite 行组装成与后端 `ToTransactionInfoResponse`（`models/transaction.go:650-699`）一致的前端 JSON，确保 `transaction.ts` 的 `Transaction.of(...)`（`src/models/transaction.ts:324-342`）与 `addTransaction` 返回处理（`transaction.ts:1284-1317`）不改 store 也能跑通：
+
+| 字段 | 本地组装规则 |
+|---|---|
+| `id` | `String(transaction_id)`（本地临时行即负数临时 ID 字符串，如 `"-1"`） |
+| `timeSequenceId` | `String(transaction_time)`（序列值 `秒×1000+序号`） |
+| `time` | `Math.floor(transaction_time / 1000)`（Unix 秒 number，与服务端 `GetUnixTimeFromTransactionTime` 整除一致） |
+| `type` | **API `TransactionType`（1–4）**：`ToTransactionType(dbType)`（`models/transaction.go:85-99`），DB `TRANSFER_OUT(4)` 与 `TRANSFER_IN(5)` 均映射为 `4`（`TRANSACTION_TYPE_TRANSFER`）；**不能直接透传 DB `type=5`** |
+| `categoryId`、`sourceAccountId`、`sourceAmount`、`destinationAccountId`、`destinationAmount` | 主腿/普通行按 `ToTransactionInfoResponse` `:657-665` 取值（`sourceAccountId=account_id`、`sourceAmount=amount`；`TRANSFER_OUT` 时 `destinationAccountId=related_account_id`、`destinationAmount=related_account_amount`；非转账省略 `destinationAccountId`/`destinationAmount` 或 `destinationAccountId:"0"`，与线上 `omitempty` 一致） |
+| `tagIds` | 查本地 `transaction_tag_index WHERE transaction_id = <主腿id> AND deleted = 0`，`tag_id` 转十进制字符串数组 |
+| `comment`、`notes`、`hideAmount`、`utcOffset` | `comment` 直接取；`notes` 取 `transaction_notes WHERE transaction_id=? AND deleted=0` 的 `content` UTF-8 字符串（无则 `''`）；其余直接取 |
+| `editable` | **恒 `false`**（P1 手机端禁改/删旧记录；移动端列表 `ListPage.vue:311,315` 与对账单 `ReconciliationStatementPage.vue:250,253` 原生按 `v-if="transaction.editable"` 隐藏编辑/删除按钮） |
+| `pictures` | **省略（`undefined`）**，不返回任何 `originalUrl`（见 §6.5） |
+| 嵌入关联对象（`category`/`sourceAccount`/`destinationAccount`/`tags`） | **省略不嵌入**——上游 `services.getTransactions`/`getAllTransactionsByMonth`/`getTransaction` 的 URL 固定带 `trim_account=true&trim_category=true&trim_tag=true`（`services.ts:572,578,696`），线上 VO 就不含这些嵌入对象，页面/store 用 `categoryId`/`accountId`/`tagIds` 自行关联 store 数据，保持一致 |
+
+**各被拦截 `services.*` 方法的精确入参/返回契约（camelCase JS 入参，禁止按 HTTP query snake_case 去收参）**：
+
+- **`getTransactions(req)`**（`services.ts:568`，入参类型 `TransactionListByMaxTimeRequest` `src/models/transaction.ts:632-647`；调用方 `transaction.ts:1012-1026`）：
+  - 入参字段：`maxTime: number`、`minTime: number`（**`transaction_time` 序列值**，`transaction.ts:1014` `minTime * 1000` 证实；约 1.7×10¹² 远小于 `2^53` number 精确）、`count: number`、`page: number`（从 1 开始）、`withCount: boolean`、`type: number`（API type 0–4）、`categoryIds: string`（逗号分隔 ID 字符串，可空串）、`accountIds: string`（逗号分隔）、`tagFilter: string`、`amountFilter: string`、`keyword: string`、`matchMode: number`；
+  - 过滤与分页：默认只查本地 `deleted = 0` 且 DB `type IN (1,2,3,4)` 行（与列表 `noDuplicated=true` 对齐；若 `accountIds` 恰好只有 1 个账户时按上游 `:3120-3121` 规则可含 `TRANSFER_IN` 并用其 `related_id` 关联主腿行翻转生成 VO，或直接统一只返回主腿避免重复展示——P1 统一**按主腿/普通行去重返回**，多账户/单账户视图语义等价于“以转账主笔展示”，更直观且无重复）；`maxTime > 0` → `transaction_time <= maxTime`、`minTime > 0` → `transaction_time >= minTime`；`type`（API type）过滤规则对齐 `transactions.go:3095-3111`；`categoryIds`/`accountIds` 按逗号拆成整数列表做 `IN` 过滤（`accountIds` 若传父账户需先展开其子账户 ID，对齐 `GetAccountOrSubAccountIds`）；`tagFilter`/`amountFilter`/`keyword` 支持常规值（`keyword` 对 `comment` 与 `notes` 做子串匹配），空串不过滤；
+  - 排序 `ORDER BY transaction_time DESC`（同毫秒序号内用 `transaction_id DESC` 稳定次序；服务端分页游标用 `transaction_time <= maxTime` 闭区间配合 `page`/count 语义——本地按上游 `count`/`page` 切片并与 `nextTimeSequenceId` 对齐，确保 `loadTransactions` 的 `hasMore` 行为一致：`services.ts` 线上服务端逻辑 `len > count` 时取前 `count` 条并设 `nextTimeSequenceId` 见 `api/transactions.go:193-199`，本地复刻：**实际查询 `count+1` 条**（`page=1` 常规下拉；若传 `page` 按 offset 兼容），若返回数 > `count` 则 `items` 截前 `count` 条且 `nextTimeSequenceId = String(items[count].transaction_time)`（或对齐上游 `transactions[count].TransactionTime` 原值），否则不带 `nextTimeSequenceId`；`withCount` 为 true 时附 `totalCount: number`）；
+  - 返回 `{ data: { success: true, result: { items, nextTimeSequenceId?, totalCount? } } }`。`nextTimeSequenceId` 用十进制字符串（上游 `json:",string"` 运行时即字符串；前端 TS `nextTimeSequenceId?: number` 只是标注，运行时 `transaction.ts:1060` 原样透传回下轮 `maxTime`），适配器下轮读 `maxTime` 时同时兼容 string/number（用 `BigInt` 解析后转安全比较，避免精度问题）。
+- **`getAllTransactionsByMonth(req)`**（`services.ts:574`，类型 `src/models/transaction.ts:649-661`，调用方 `transaction.ts:1104-1115`）：
+  - 入参：`{ year, month /*1–12*/, type, categoryIds, accountIds, tagFilter, amountFilter, keyword, matchMode, mustHavePictures?, withPictures? }`；
+  - 查询：`deleted = 0` 主腿/普通行 + 上述筛选 + **按每笔 `timezone_utc_offset`（分钟）计算其本地年月等于 `(year, month)`**（对齐 `GetTransactionsInMonthByPage` 末尾 `IsUnixTimeEqualsYearAndMonth` 过滤 `transactions.go:485-488`：`((transaction_time / 1000) + timezone_utc_offset * 60)` 按 UTC 格式化出的年月即交易当地时间年月）；按 `transaction_time DESC` 排序；
+  - 返回 `result` 形状为 **`{ items: TransactionInfoResponse[], totalCount: number }`**（`TransactionInfoPageWrapperResponse2`，`src/models/transaction.ts:813-816`，**不带 `nextTimeSequenceId`**，月度列表一次性返回整月）。
+- **`getTransaction({ id, withPictures, withNotes })`**（`services.ts:691`，调用方 `transaction.ts:1231`）：按 `id`（十进制字符串）查本地 `transaction`（`deleted=0`；若为转账第二腿 DB type=5 则关联主腿后按主腿组装，与线上详情展示一致）→ 组装上表 `TransactionInfoResponse`（`notes` 返回 `notes` 原文 UTF-8 字符串供 `withNotes:true` 使用，`tagIds` 取主腿标签）→ `result` 为该对象（找不到返回业务 reject）。
+- **`getAllTransactionTemplates({ templateType, scheduledStatus? })`**（`services.ts:888`，调用方 `transactionTemplate.ts:102` 传 `{ templateType: TemplateType.Normal.type }`）：
+  - 查询本地 `transaction_template` 表：`template_type = req.templateType AND deleted = 0`（若传了 `scheduledStatus` 对计划模板按状态过滤，普通模板调用不传 `scheduledStatus` 无需过滤），按 `display_order ASC` 排序；注意模板表 `type` 列存的就是 **API `TransactionType`（1–4）**（`models/transaction_template.go:48`），模板标签存在行内 **`tag_ids` 逗号分隔字符串列**（`:58`），不查 `transaction_tag_index`；
+  - 组装 `TransactionTemplateInfoResponse`（`models/transaction_template.go:159-173,367-441`）：`{ id: String(template_id), timeSequenceId: String(created_unix_time * 1000), time: 0, type: row.type /*API type*/, categoryId: String(category_id), utcOffset: (template_type 为计划模板 ? scheduled_timezone_utc_offset : 本机当前时区分钟偏移), sourceAccountId: String(account_id), sourceAmount: amount, destinationAccountId: String(related_account_id)（转账时）, destinationAmount: related_account_amount（转账时，非转账省略或 null）, hideAmount, tagIds: row.tag_ids ? row.tag_ids.split(',') : [], comment, editable: true, templateType: row.template_type, name: row.name, displayOrder: row.display_order, hidden: !!hidden }`（普通模板上游不含 `scheduledFrequencyType` 等 `scheduled*` 字段，省略即可，见 `:382` 仅 SCHEDULE 类型填充；`geoLocation` 省略）；`result` 直接为**数组**（前端 `TransactionTemplate.ofMultiTemplates(data.result)` 逐元素读取，`src/models/transaction_template.ts:123-157`）。`getTransactionTemplate` 按同一映射返回单个对象。
+
+### 7.2 本地新增表（v11 DDL）
 
 ```sql
 CREATE TABLE sync_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  device_id TEXT NOT NULL,
-  last_changes_key TEXT,            -- 已应用的最新 changes 日志对象 key（与 last_batch_seq 同步推进）
-  last_batch_seq INTEGER NOT NULL DEFAULT 0,  -- v8：数值游标（v8 审核 §3.1），新批次筛选与推进按 batchSeq
-  max_issued_seq INTEGER NOT NULL DEFAULT 0,  -- v8：已分配的最大 outbox seq 高水位，持久化防重建复用（F2）
+  device_id TEXT NOT NULL,                 -- 本机设备 ID（UUID/hex，不含 ':' 字符，供 replayRef 解析）
+  epoch INTEGER NOT NULL DEFAULT 1,        -- v11：同步纪元，只从 manifest / bootstrap 信封读取（D25）
+  last_changes_key TEXT,                   -- 已处理最大 batchSeq 批次的完整 changes 对象 key（与 last_batch_seq 同步推进）
+  last_batch_seq INTEGER NOT NULL DEFAULT 0, -- 数值游标，只按 batchSeq 数值比较推进
+  max_issued_seq INTEGER NOT NULL DEFAULT 0, -- 已分配最大 outbox seq 高水位，同事务分配（F2/D18）
   last_push_at INTEGER,
   bootstrap_done INTEGER DEFAULT 0
 );
 
 CREATE TABLE outbox (
-  seq INTEGER PRIMARY KEY,                 -- v8：由 max_issued_seq+1 在同一事务显式分配（F2），不用 AUTOINCREMENT
+  seq INTEGER PRIMARY KEY,                 -- 显式赋 max_issued_seq+1，不用 AUTOINCREMENT
   op TEXT NOT NULL,                        -- add_transaction / add_transfer
-  local_id TEXT NOT NULL,                  -- 本地临时ID（负数字符串）
-  related_local_id TEXT,                   -- v6：转账第二腿的本地临时ID（B3）
-  req_time_sec INTEGER NOT NULL,           -- v6：请求 time（Unix 秒），崩溃恢复时间窗基准（M1）
-  payload TEXT NOT NULL,                   -- 与 API 创建请求体对齐；payload.time 必须为 Unix 秒
+  local_id TEXT NOT NULL,                  -- 主腿本地临时负数 ID（字符串）
+  related_local_id TEXT,                   -- 转账第二腿本地临时负数 ID（字符串）
+  client_session_id TEXT NOT NULL,         -- 本 outbox 行固定 clientSessionId；重试新 seq 时生成新值（v11）
+  payload_hash TEXT NOT NULL,              -- canonical payload 的 sha256（与桶内对象一致，防错配）
+  req_time_sec INTEGER NOT NULL,           -- = payload.time（Unix 秒），崩溃核查窗口基准
+  payload TEXT NOT NULL,                   -- 严格等于 TransactionCreateRequest JSON；time 为 Unix 秒；pictureIds 恒 []
   created_at INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',  -- pending / pushed / acked / failed
-  server_id TEXT,                          -- ack 后回填（映射表）
-  retry_count INTEGER DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',  -- v11 状态机：pending / pushed / acked / failed / abandoned（abandoned 仅从 failed 进入）
+  server_id TEXT,                          -- ack 后回填主腿 serverId
+  related_server_id TEXT,                  -- ack 后回填第二腿 serverId（v11 显式列）
+  pending_confirm INTEGER NOT NULL DEFAULT 0, -- v11：置 acked/failed/abandoned 时置 1；PUT confirm 成功后才清 0（D24）
+  retry_count INTEGER NOT NULL DEFAULT 0,  -- 用户主动重试次数统计（不用于自动重试）
   last_error TEXT
 );
+CREATE INDEX idx_outbox_status ON outbox(status);
+CREATE INDEX idx_outbox_pending_confirm ON outbox(pending_confirm) WHERE pending_confirm = 1;
 
 CREATE TABLE id_map (                      -- re-key 审计/兜底（P1 即建）
   local_id TEXT PRIMARY KEY,
   server_id TEXT NOT NULL,
-  related_local_id TEXT,                   -- 转账另一腿
+  related_local_id TEXT,
   related_server_id TEXT,
-  server_transaction_time INTEGER,         -- v3：服务端最终时间（审核 R9）
-  related_server_transaction_time INTEGER, -- v3：转账另一腿的服务端时间
+  server_transaction_time INTEGER,
+  related_server_transaction_time INTEGER,
   acked_at INTEGER
 );
 
-CREATE TABLE deferred_replay (              -- v4：被跳过的 replay 记录，re-key 后补应用
-  table_name TEXT NOT NULL,                 -- v6：所属表（transaction / transaction_tag_index / transaction_notes…）
-  record_id TEXT NOT NULL,                  -- 服务端记录 ID
-  batch_key TEXT NOT NULL,                  -- 承载该记录最新版本的 changes 对象 key
-  batch_seq INTEGER NOT NULL,               -- v7：该批次单调序号，"最新"按数值比较而非 key 字典序（V7-3）
-  replay_ref TEXT NOT NULL,                 -- v6：<deviceId>:<seq>，关联 outbox（B3）
+CREATE TABLE deferred_replay (              -- 被跳过待补应用的行指针（只存指针不存行数据）
+  table_name TEXT NOT NULL,                 -- 所属镜像表名
+  record_id TEXT NOT NULL,                  -- 服务端记录主键（十进制字符串，对应上表 PK 列）
+  batch_key TEXT NOT NULL,                  -- 最后一个实际包含该行的批次对象 key
+  batch_seq INTEGER NOT NULL,               -- 该批次的 batchSeq 数值（取最新一律按此数值比较）
+  replay_ref TEXT NOT NULL,                 -- 关联标识：普通 "<deviceId>:<seq>" 或挂起 "hold:<deviceId>:<seq>"；条件②更新时保留原值不变
   created_at INTEGER NOT NULL,
-  PRIMARY KEY (table_name, record_id)       -- v6：每条记录至多一行（B4）
+  PRIMARY KEY (table_name, record_id)       -- 每条记录至多一行
 );
 
 CREATE TABLE conflict_copy (               -- P2 启用
@@ -459,41 +560,88 @@ CREATE TABLE conflict_copy (               -- P2 启用
 );
 ```
 
-### 7.3 离线 ID 与 re-key（v7 修正）
+### 7.3 离线 ID、re-key、补应用与幂等（v11 重写）
 
-**事实**：服务端创建时无条件重分配 ID（`transactions.go:599-608`），创建请求无 id 字段；UUID 位布局 `32+4+8+19` 含 type/serverId 命名空间。**任何"客户端预生成服务端同构 ID"的设想都不成立。**
+**事实**：服务端创建时无条件重分配 ID（`transactions.go:599-608`），创建请求无 id 字段；UUID 位布局 `32+4+8+19` 含 type/serverId 命名空间，任何“客户端预生成服务端同构 ID”都不成立。
 
-**方案**：
-1. 离线新增用**本地临时 ID = 负数**（服务端 ID 恒正，天然不撞）：`-(当前秒 × 1_000_000 + 设备内自增)`，字符串传递（v3：位宽由 1000 加宽到 10^6，避免同秒自增 >1000 时与下一秒撞号，审核 R4）
-2. 转账两条腿各一个临时 ID，本地 `RelatedId` 互指，同一 SQLite 事务写入
-3. daemon 整批 POST 完成后**统一做一次快照读回**（D14，v6）：从快照按主腿 `Id` 读回主腿行 `RelatedId`（= 第二腿 server ID）、两腿 `transaction_time`、主腿下全部 `transaction_tag_index` **完整行**（`tagIndexId` / `tagId` / `transactionId` / `transactionTime`），写入回放账本后再发 ack（ack 载荷见 §8.3）。**不能只看 POST 响应**——返回体不含这些字段（B2）
-4. 手机应用 ack 时**单事务 re-key**（D13，v7 修正）：① 删除该交易（按旧临时 `TransactionId`）的本地 `transaction_tag_index` 行；② 插入 ack 带回的服务端 tag index 完整行；③ 改交易主键、转账 `RelatedId` 互指、`transaction_notes.TransactionId`（PK 随交易走）、picture 引用；④ 本地 `transaction_time` 更新为服务端最终值；⑤ 写 `id_map`、`outbox.status='acked'`——**不删除 `deferred_replay` 行**（v7，审核 V7-1：这些行承载着尚未补应用的服务端完整行，删掉后批次游标已过，`transaction` 两腿与 `notes` 的 `CreatedUnixTime`/`UpdatedUnixTime`/`CreatedIp`/`ScheduledCreated` 永远补不回来）。**任一步失败整体回滚**（下轮重来）
-5. re-key 前该记录在 UI 标"待同步"；re-key 失败（如本地库损坏）可从 `id_map` + changes 日志重建
-6. **时间以服务端为准**（v3）：服务端在同秒冲突时自动把 `transaction_time` 顺延为"同秒内最新 + 1"（`transactions.go:2787-2829`），转账第二腿固定为主腿 + 1（`:2831-2836`）→ 本地**不得**用自己推算的时间覆盖服务端值
-7. **补应用与当轮 changes 合并**（v6，v7 修正）：遍历 `deferred_replay` **全部剩余行**（**不受跳过条件②约束**——条件②只决定"收到新批次行时要不要跳过"，不决定"补应用时要不要处理"），与本轮新批次按 `(table_name, record_id)` 合并去重、**保留 `batch_seq` 最大的一份数据**（v7：按数值比较，不按 key 字符串），按其 `batch_key` GET 批次信封取出 `data` 完整行 upsert，**在同一事务里删除这些 deferred 行** + 重算余额一次 + 同步推进 `last_batch_seq` 与 `last_changes_key`（未跳过的新批次行也一并先与该集合按最大 `batch_seq` 合并，统一一次落库）。**绝不允许旧批次数据在新批次之后落库**（B4 / V7-1）
+**1. 本地临时负数 ID 分配（v11，替代 `秒×10^6+自增`）**：
+- 在本地 SQLite **写事务内**直接基于当前表中最小负数 ID 递减分配，不依赖时钟、不依赖内存/持久化计数器：
+  - 临时 `transaction_id`：执行 `SELECT COALESCE(MIN(transaction_id), 0) FROM transaction WHERE transaction_id < 0` 得 `m`（无负行时为 0），新 ID = `m - 1`（首个 `-1`，随后 `-2, -3, …`）。**必须用 64 位整数/BigInt 或十进制字符串精确计算**（负数远未达精度问题，`MIN` 在 SQLite 内完成减法 `MIN - 1` 更稳：直接一条 SQL 表达式 `SELECT COALESCE(MIN(transaction_id), 0) - 1 FROM transaction WHERE transaction_id < 0` 让 SQLite 64 位算术计算，再按十进制字符串取出）；
+  - 转账第二腿在同一事务内紧接着再执行一次上式，得到下一个更小负数（两腿不同 ID），`related_id` 互指（主腿 `related_id = X2`、第二腿 `related_id = X1`；主腿 `related_account_id` 为目的账户，第二腿按 `GetRelatedTransferTransaction` 规则写全字段，保证本地 VO 与 Σ 查询一致）；
+  - 临时 `tag_index_id`：同理 `SELECT COALESCE(MIN(tag_index_id), 0) - 1 FROM transaction_tag_index WHERE tag_index_id < 0`，离线选几个标签就同事务插几行（`tag_index_id` 负数、`transaction_id = X1` 主腿、`uid` 本人、`tag_id` 分类标签 ID、`transaction_time` = 本地主腿时间、`deleted=0`、时间戳为当前秒）；
+  - 上述算法**重启不归零、不受 NTP 时钟回拨影响、与 seconds 无关、永不撞 PK**，整库备份恢复后也天然连续。
 
-**幂等（D9 + D15）**：daemon 的 `state.db` 持久化回放账本 `(device_id, seq) → server_id(s), related_server_id, 两腿 transaction_time, server_tag_indexes, status, replayed_at, ack_body, confirmed`。回放前查账本，命中即跳过回放；**ack 补发不依赖 outbox 重传**：每轮用 LIST acks 的结果判断 `acks/<dev>/<12位零填充seq>.json` 是否仍在，缺失且 `confirmed=false` → 直接用账本里的 `ack_body` 重新 PUT；收到 `confirm/` 后置 `confirmed=true`。clientSessionId 仅作短期辅助（且需确认 `EnableDuplicateSubmissionsCheck` 已启用——spike 验证项）。
+**2. 离线新增本地落库（单事务）**：
+在一个本地 SQLite 事务内完成：分配临时 `transaction_id`（转账再分配第二腿）与本地 `transaction_time`（§7.5）→ 写本地 `transaction` 行（`deleted=0`，`created_unix_time`/`updated_unix_time` 暂记当前秒，`created_ip=''`，`scheduled_created=0`，`hide_amount`/`timezone_utc_offset`/`comment` 按草稿填）→ 写临时 `tag_index`/`notes` 行 → 分配 `seq = max_issued_seq+1` 并更新 `sync_state.max_issued_seq` → 写 `outbox` 行（`status='pending'`，`payload.time = floor(本地主腿 transaction_time / 1000)`，`clientSessionId` 生成 UUID 持久化，`payloadHash` 计算，`pictureIds` 恒 `[]`）。提交后立即重算/失效本地余额缓存，UI 立即可见。
 
-### 7.4 余额规则（v2 修正）
+**3. daemon 回放与快照读回（D14）——顺序写死如下**：
+- 对本轮认领的回放批次按数值 `seq` 升序**串行逐笔 POST**（不同时并发多个 POST）。每拿到 HTTP 200 成功响应，立即在 `state.db` 更新该 `in_flight` 行 `known_server_id = <响应主腿 id 十进制字符串>`（单语句落盘持久化，证明服务端已建账成功）并把 `{serverId, timeSequenceId}` 记入本轮内存成功列表，**此时尚不写 `replay_ledger`、不删 `in_flight`**（保证 `replay_ledger` 中任何 `success` 行都带有完整 `ack_body` 与完整字段，不存在“账本成功但载荷为空”的中间态）。
+- 某笔若返回 **HTTP 4xx 且合法 JSON 含数字 `errorCode`**（确定性 `failed`）：无需等快照读回，立即在 `state.db` **单事务**写入 `replay_ledger(status='failed', ack_body=失败响应, confirmed=false, row_ids 为空)` 并删除对应 `in_flight` 行，提交后 PUT 对应失败 ack 对象并 DELETE 桶内该 `outbox` 对象（不中止本轮其他 seq，参数错误互不影响）。
+- 某笔若落入 **`unknown`**（5xx/非 JSON/超时/断连）：在 `state.db` 事务把该 `in_flight.state` 改为 `'unknown'`，并**立即停止本轮后续所有新 POST**（避免扩大未知面与破坏顺序预期），转入遗留 `unknown` 人工核查流程（§9.2.1）。桶内对应 `outbox` 对象保留或删除均可，但回放候选检查按 D9/D17 先查 `replay_ledger` 与 `in_flight`，命中 `in_flight` 一律跳过 POST（建议转入 `unknown` 时顺手 DELETE 桶内该 `outbox` 对象减少堆积，请求参数已完整存于 `in_flight.payload_json`）。
+- 本批 POST 循环结束（正常跑完或遇 `unknown` 中止）后，若内存成功列表非空，**统一做一次 Backup 快照读回（D14）**：按每个主腿 `serverId` 从快照读取主腿 `transaction` 完整行、按主腿 `related_id` 读第二腿 `transaction` 完整行、主腿全部 `transaction_tag_index` 完整行、`transaction_notes` 完整行（若有），并为每笔组装完整 `ack_body`（含完整行与 `serverTagIndexes` 等摘要字段）和 `row_ids`；随后在 `state.db` 事务内写入各笔 `replay_ledger(status='success', ...)` 并删除对应 `in_flight` → 提交后逐个 PUT `acks/` 对象 → 写 `device_state`（在 DELETE `outbox` 前）→ DELETE 对应桶内 `outbox` 对象。若快照读回或 `state.db` 写入前崩溃，这些记录因 `in_flight` 仍在（重启转 `unknown`）走快照查证人工确认，绝不盲目重 POST。
 
-- 本地余额 = **Σ 全部未删除流水的有向金额（含 MODIFY_BALANCE）**；跨币种转账按 `RelatedAccountAmount` 分别计入两条腿；子账户/多币种聚合本地实现
-- 前端拿不到 `balanceTime`（`src/models/account.ts:744-764`），做不了"基线+增量"，P1 直接全量重算（7000 笔 < 100ms）
-- **校准与单一口径（v8 修正，F5）**：服务端 balance 是增量维护的派生值，可能有历史漂移。每次拉到 changes 中的账户对象或本地重算后，可对比本地重算值与服务端 `balance`；**不一致 → 手机端仍恒显示本地重算 Σ，仅记录并展示告警提示人工核对（引导回网页版处理），不回切显示值、不改写流水**。P1 杜绝“显示服务端值 / 重算回本地值”来回跳。
-- 离线禁止创建 MODIFY_BALANCE（N6）
+**4. 手机应用 ack（单事务删插 re-key + 入口幂等，D13/D24）**：
+- 入口幂等（在逐个 ack 处理的事务前/事务内首步判断）：
+  - 按 `ack.seq` 查本地 `outbox`：若不存在该 `seq`（或 `ack.deviceId != sync_state.device_id`）→ 记告警跳过不崩；
+  - 若本地 `outbox.status == 'acked'` 或 `'abandoned'`，或 `id_map` 已存在 `local_id → 同一 server_id` → **不执行 re-key**；仅在事务内把 `pending_confirm` 置 1（确保桶里仍残留的该 ack 会被再次 confirm 清掉）并直接返回成功，继续处理下一个 seq；
+  - 若 ack 为失败（`status != success` / 带 `error`）：仅当本地 `outbox.status != 'abandoned'` 时，在事务内更新 `outbox.status='failed'`、`last_error=error.message`（附加 `errorCode` 供 UI 分支判断）、`pending_confirm=1`；**不改动本地 `X1` 临时交易行**；返回继续下一 seq。
+- 成功 ack 的 re-key 单事务（本地 SQLite），先按本地是否存在临时行 `X1` 分两条分支（共用收尾，防重建路径旧 ack 覆盖新快照）：
+  1. 公共校验：`ack.localId == outbox.local_id`（不符立即报错回滚该 ack 并告警，不动数据）；记 `Y1 = ack.serverId`、`Y2 = ack.relatedServerId`、`X1 = outbox.local_id`、`X2 = outbox.related_local_id`。
+  2. **分支 A（本地 `transaction` 中存在临时行 `X1`——正常 re-key 路径）**：
+     - 先删后插清目标（零 PK 冲突）：删除 `transaction_tag_index WHERE transaction_id IN (X1, X2, Y1, Y2)`（或 `tag_index_id` 命中 ack 集合的残留行）→ 删除 `transaction_notes WHERE transaction_id IN (X1, X2, Y1, Y2)` → 删除 `transaction WHERE transaction_id IN (X1, X2, Y1, Y2)`；
+     - 插入 `ack.serverTransaction`（主腿完整行）、`ack.relatedServerTransaction`（非 null 时）、`ack.serverTagIndexes` 全部完整行、`ack.serverNotes`（非 null 时完整行，`content` UTF-8 写入）；
+     - 因跳过规则（B1 修复后）在 `X1` 未 ack 前服务端行不会落库，此处本地正常只有 `X1` 没有 `Y1`；若有极端残留也已在上一步清掉换 ack 行。紧随其后的补应用会把 deferred 中 `batch_seq` 最大的更新版本覆盖上来（不会回退，见 §7.3 第 6 点）。
+  3. **分支 B（本地 `transaction` 中不存在临时行 `X1`——全新安装/重建恢复路径）**：本地 bootstrap/changes 可能已经包含比 ack 快照**更新**的 `Y1` 版本（服务端后续在线编辑已进快照），因此**绝不用 ack 旧行覆盖已存在的 `Y1`**：
+     - 若本地不存在 `Y1`（回放发生在 bootstrap 之后）→ 直接插入 ack 的 `serverTransaction`（及非 null 的 `relatedServerTransaction`）；对应子表按主键补缺；
+     - 若本地已存在 `Y1`（bootstrap 或此前 changes 已同步到更新或相同版本）→ **保留本地 `Y1`/`Y2` 行不动**，仅对本地尚不存在的 `tag_index_id` 做补缺插入（不覆盖已存在 `tag_index` 行）；
+     - `notes` 同理：仅当本地不存在 `Y1` 的 `notes` 且 ack 带 `serverNotes` 时补缺插入，不覆盖已有 `notes`。
+  4. 两分支共用收尾：写/更新 `id_map`（`local_id → server_id` 等映射与审计时间，服务端时间字段优先取本地最终落库的 `Y1` 行 `transaction_time`）→ 更新 `outbox`：`status='acked'`、`server_id`、`related_server_id`、`pending_confirm=1` → **不删除 `deferred_replay` 行**；
+  5. 提交后本地临时 Σ 缓存自动按新行重算（金额不变，数值连续性不变，余额不跳变）。
+  - `picture_ids` 引用 P1 恒无本地图片关联（`pictureIds` 空），无需处理 `transaction_picture_info` re-key（P2 若上图片再扩展）。
 
-### 7.5 本地 transaction_time 生成规则（v3 新增，审核 R3）
+**5. 时间以服务端为准**：`transaction_time` 来自 ack 完整行/`transaction_time`（或 D14 快照值），转账第二腿 `transaction_time` 取 `relatedServerTransaction.transaction_time`（服务端写入恒为主腿 `+1`，`transactions.go:2832`，但仍从快照读回核对而非硬算）；本地不得用自己推算的序号/时间覆盖。
 
-服务端语义（`pkg/utils/datetimes.go:520-532`）：`transaction_time = 秒 × 1000 + 序号`，序号范围 0–999。
+**6. 补应用与当轮 changes 合并（v11 精确过滤谓词，D11）**：
+- 补应用候选集 = `deferred_replay` 中所有满足 **`!isPendingRef(r.replay_ref)`** 的行（统一谓词 `isPendingRef` 伪代码见 §8.3——普通 ref 检查本地 outbox 是否已 `acked`，`hold:` 挂起 ref 检查本地 outbox 是否仍处于 `pending`/`pushed`；即该 deferred 行对应的 re-key 或核查挂起已解除、但 deferred 行尚未落库清理的行。**条件②只用于决定“新批次行要不要跳过并更新 deferred”，不再决定补应用要不要处理**）；
+- 本轮未跳过的批次行（每行自带其所属批次的 `batchSeq` 与 `batchKey`）与该补应用候选集按 `(table_name, record_id)` 合并到 map，**只保留 `batch_seq` 最大的一份**（若同 `batch_seq` 同记录出现，同批次内不会重复 PK，取其一即可）；
+- **先在 SQLite 事务外**收集合并结果涉及的所有不同 `batch_key`，去重后逐个 GET 批次信封（同一 `batch_key` 只 GET 一次，从信封 `rows` 中取出对应 `(table, record_id)` 的 `data` 或 `op`）→ 任一所需批次 GET 失败或信封中缺该行 → **本轮 changes/补应用落库整体中止，不写库、不删 deferred、不推进 `last_batch_seq`/`last_changes_key`**（下轮游标未过会自动重拉/重试）；
+- 全部数据在内存备齐后，开一个**短 SQLite 写事务**：按顺序统一 upsert 各表完整行（`data` 按 §7.1 编码规则转列绑定；正常 upsert 会覆盖 re-key 写入的行并补齐/刷新为更新版本）或执行 `op='delete'` 的硬删（`DELETE FROM <table> WHERE <pk列> = recordId`）→ **同事务删除本次已落库/已删除对应的 deferred 行** → 失效并重算本地 Σ 缓存一次 → 若有本轮已处理的新批次则把 `last_batch_seq` 推进到本轮处理的最大 `batchSeq`（`last_changes_key` 更新为该 `batchSeq` 对应 key；跳过的批次游标照常越过它们，因为未 re-key 的行指针完整保存在 deferred 中）→ 提交。
 
-- 手机离线创建交易本地按 `秒×1000+序号` 生成，本地约定同秒序号 ≤ 998（转账第二腿 = 主腿 +1 且不跨秒）——**这只是本地排序/展示约定，与服务端是否拒绝回放无关**（本地 `transaction` 已不建 `UNIQUE(uid, transaction_time)`）
-- **本地序号不上传，服务端独立分配时间**（v8 修正因果，F4）：上传的 `payload.time` 是 Unix 秒，服务端 `createNewTransactionModel` 设为 `req.Time × 1000`（`api/transactions.go:3517`）并在 `:605` 再归一为 `秒×1000`；插入冲突时查该秒 `transaction_time` 最大行（`sameSecondLatest`）：
-  - **仅当 `sameSecondLatest == 秒×1000 + 998`（即 `maxTransactionTime-1`）时**返回 `ErrTooMuchTransactionInOneSecond`（`transactions.go:2815-2816`）；
-  - 否则主腿重试插入位置为 `sameSecondLatest + 1`（`:2819`）——典型顺序填满下，主腿最高可落在 `+998`；**转账第二腿 = 主腿 + 1（`:2832`）落在 `+999` 时仍与主腿同一秒**（`:2834` 判的是秒相等，`+998`/`+999` 同秒，不报错），主腿 `+998` + 第二腿 `+999` 可合法占满 1000 位；
-  - 若 `+999` 已被占用（如前一笔转账第二腿），`sameSecondLatest = +999 ≠ +998` **不触发 2815**，主腿位置变为 `+1000`（**跳到下一秒序号 0**），第二腿在下一秒 `+1` 也不跨秒；仅当主腿在下一秒 `+1000` 的二次插入仍撞唯一索引时，`:2822-2824` 返回通用 DB 错误（不重试第二次）→ daemon 收到失败 ack → outbox failed 人工处理。
-- `transaction_tag_index.TransactionTime` = 主腿最终时间（`transactions.go:2855`）
-- **最终 `transaction_time` 一律以 ack 回传 / 快照读回的服务端值为准**（§7.3 第 6 条），本地不得用自己推算的序号覆盖
-- `outbox.payload.time` **必须是 Unix 秒**（= `floor(local_transaction_time / 1000)`，v6）：服务端 `createNewTransactionModel` 会 `GetMinTransactionTimeFromUnixTime(req.Time)`（`pkg/api/transactions.go:3517`，即 `× 1000`）；若误传毫秒级 `transaction_time`，服务端会再乘 1000（审核 M1）
-- 本规则是 §14"逐表 diff 为零"与列表分页（依赖 `nextTimeSequenceId`）的前提
+**幂等（D9 + D15，daemon 侧）**：daemon `state.db` 的 `replay_ledger` 主键 `(device_id, seq)` 只存确定结论（`status='success'` 含完整行 ID 集合/字段/`ack_body`/`confirmed=false`；`status='failed'` 含失败 `ack_body`/`confirmed=false`/空行集合）。回放前查账本：命中即跳过 POST；对 `confirmed=false` 的账本行，用每轮分页 LIST `acks/` 的结果判断 `acks/<dev>/<12位零填充seq>.json` 是否仍在，缺失则直接用账本 `ack_body` 重新 PUT；收到合法 `confirm`（`epoch` 匹配）后在 `state.db` 单事务把对应 seq `confirmed=true` → 删桶内对应 `acks` 对象 → 删该 `confirm` 对象（`ignoredSeqs` 还会删对应残留桶内 `outbox` 对象）。clientSessionId 仅作服务端短期辅助，不作幂等依据。
+
+### 7.4 余额规则（v11 精确公式，D5）
+
+- **本地账户余额 = Σ 全部未删除流水的有向贡献，且每行只计入它自己的 `account_id`**（与服务端 `transactions.go:145-155,240-250` 完全同构）：
+
+  | DB `type` | 含义 | 对该行 `account_id` 账户 Σ 的贡献 |
+  |---|---|---|
+  | 1 (`MODIFY_BALANCE`) | 余额调整 | **`+ related_account_amount`**（差额列！不是 `amount` 目标余额） |
+  | 2 (`INCOME`) | 收入 | `+ amount` |
+  | 3 (`EXPENSE`) | 支出 | `- amount` |
+  | 4 (`TRANSFER_OUT`) | 转账转出主腿 | `- amount` |
+  | 5 (`TRANSFER_IN`) | 转账转入第二腿 | `+ amount`（`amount` 已是目的币种金额） |
+
+  公式：`localBalance(accId) = Σ contribution(row)`（`row` 取本地 `transaction` 中 `account_id == accId AND deleted == 0` 的行，含本地未 ack 临时负数 ID 行）。**绝不**再往 `related_account_id` 重复记账、**绝不**对第二腿用 `related_account_amount`（那是源币种金额）。
+- **前端拿不到 `balanceTime`/`balance_time`**（`src/models/account.ts:605,744-764`），P1 直接全量 Σ 或内存缓存失效重算（7000 笔 < 100ms），不做“基线+增量”。
+- **存储与显示分离（D5）**：本地 `account.balance` 列只保存 changes 同步来的**服务端 `balance`**（不在本地写入重算值）；UI 展示与首页资产聚合读取 `localBalance(accId)`（仅统计 `account.deleted == 0` 的账户）。跨币种总资产汇总复用前端现有汇率/汇总逻辑，不把不同币种 `localBalance` 直接相加。
+- **校准与单一口径**：每次拉完 changes 或本地重算后可对比 `localBalance(accId)` 与服务端 `account.balance`；不一致（历史漂移或尚未同步到的在途变更）时**手机仍恒显示本地重算 Σ，仅记录/展示告警提示人工核对（引导回网页版）**，不回切显示值、不改写流水。说明：若漂移仅因本地有未回放/未确认离线账造成，属正常在途差额，告警阈值/文案可提示“含待同步流水”而非故障，但对拍验收（待同步清零后）必须与 `account.balance` 一致（无历史漂移前提下）。
+
+### 7.5 本地 `transaction_time` 生成与服务端槽位规则（v11 精确版）
+
+服务端语义（`pkg/utils/datetimes.go:520-532`）：`transaction_time = 秒 × 1000 + 序号`，序号 0–999；`GetUnixTimeFromTransactionTime` 为整数除 1000。
+
+- **本地序号规则**：手机离线创建交易本地 `transaction_time` 按 `秒×1000+序号` 生成，本地约定同秒序号 ≤ 998（转账第二腿 = 主腿 + 1 且不跨秒，序号递增计数用本地临时表/`MAX` 查询保证同秒唯一便于展示排序）。**本地序号不上传**，只是本地排序/展示约定；本地 `transaction` 无 `UNIQUE(uid, transaction_time)`，即使本地序号极端撞了也不会写库失败，但 UI 分页用 `(transaction_time DESC, transaction_id DESC)` 稳定次序。
+- **本地序号与服务端落库位置无关**：`outbox.payload.time` **必须是 Unix 秒**（`floor(local_transaction_time / 1000)`）。服务端 `createNewTransactionModel` 用 `GetMinTransactionTimeFromUnixTime(req.Time)` 即 `req.Time × 1000`（`api/transactions.go:3517`），`CreateTransaction` 在 `:605` 再归一为 `秒×1000`；若误传毫秒级 `transaction_time`，服务端会再乘 1000（M1）。
+- **服务端插入与同秒顺延精确行为**（`transactions.go:2787-2847`，槽位按**物理行**计算，`:2807` 查 `sameSecondLatest` **不过滤 `deleted`**，已软删行同样占槽——因为 UNIQUE 索引对软删行仍生效）：
+  - 先尝试在 `s×1000`（序号 0）插入主腿；**若序号 0 空闲直接成功，不再顺延**（即使该秒 `+999` 已占也不影响序号 0 插入成功，服务端不会主动扫描空位填入）；
+  - 插入失败（撞 UNIQUE 或其他错误，`createdRows<1`/err）时查该秒 `[s×1000, s×1000+999]` 最大 `transaction_time`（`sameSecondLatest`）：
+    - **仅当 `sameSecondLatest == s×1000 + 998`（`maxTransactionTime - 1`）** 时返回 `ErrTooMuchTransactionInOneSecond`（HTTP 400，`pkg/errs/transaction.go:14`；`:2815-2816`）——典型顺序填满下普通交易最多占 `+0..+998` 共 **999 行**；
+    - 否则主腿重试插入位置为 `sameSecondLatest + 1`（`:2819`）一次：典型顺序下主腿最高落 `+998`；若主腿落 `+998` 且是转账，第二腿 = `main + 1` = `+999`，`:2834` 比较 `GetUnixTimeFromTransactionTime`（同秒）不报错，第二腿插入成功则占满 1000 槽；
+    - 若 `sameSecondLatest = +999`（例如前一笔转账第二腿已占 `+999`），`≠ +998` 不触发 2815 → 主腿重试位置为 `+1000`（**跳到下一秒序号 0**）；若下一秒序号 0 空闲则主腿落下一秒 `+0`、第二腿落下一秒 `+1`（同秒）；
+    - **二次插入失败不重试第三次**：主腿在 `sameSecondLatest+1` 二次插入仍撞行（`:2822-2824`）→ 返回原始 DB 错误（`errs.Or` 包装为 HTTP 500 `ErrOperationFailed`）；**第二腿 `sess.Insert(relatedTransaction)`（`:2838`）本身也没有重试循环**，若主腿已插入但第二腿在目标位置撞行（`:2840-2845`）→ 返回错误并由 `DoTransaction` 整体回滚两腿（`database.go:59-62`），对客户端表现为 **HTTP 500** → 按 D20 进入 **`unknown`** 快照核查（不盲目重放），不当作 4xx 确定性失败；
+    - `:2834-2836` 的“第二腿跨秒报 `ErrTooMuch`”分支在正常新建路径下**不可达**（主腿落点只可能是 `+0`、`sameSecondLatest+1`（`sameSecondLatest ≤ +997` → 主腿 ≤ `+998`）或下一秒 `+0`，主腿永不落在 `+999`）。
+- `transaction_tag_index.transaction_time` = 主腿最终时间（`transactions.go:2855`），只挂在主腿 `transaction_id` 下。
+- **最终 `transaction_time` 一律以 ack 完整行/快照读回的服务端值为准**，本地不得用自己推算的序号覆盖；`outbox.req_time_sec` 冗余存请求 Unix 秒供 `in_flight` 核查时间窗使用。
 
 ---
 
@@ -501,88 +649,252 @@ CREATE TABLE conflict_copy (               -- P2 启用
 
 ### 8.1 存储桶与访问
 
-- 专用**私有**桶（建议 `ebk-sync`），与 Joplin 桶分开；HTTPS；S3 兼容端点
-- **签名版本/path-style/region/条件写支持：未实测，资料冲突（审核 B2）→ spike 先行**（§17 任务 2）。仓库现有 S3 实现用 aws-sdk-go-v2 SigV4（`pkg/storage/s3_storage.go`），可作参照；注意其启动会 HeadBucket/CreateBucket（`:76-98`），同步桶客户端**不要**复用这段初始化逻辑
-- 手机侧 S3 客户端只需 PUT/GET/LIST/DELETE；spike 确认 SigV4 可行后自研轻量 `s3.ts`，否则按实测调整（V2 签名或换 SDK）
-- 凭据：桶级最小权限子账号密钥；手机存 Keystore；daemon 存 chmod 600 配置（不入 git）
+- 专用**私有**桶（建议 `ebk-sync`），与 Joplin 桶分开；HTTPS；S3 兼容端点；桶内前缀根为 `ebk-sync/v1/`
+- **签名版本/path-style/region/条件写支持：未实测 → spike 先行**（§16 任务 2）。仓库现有 S3 实现用 aws-sdk-go-v2 SigV4（`pkg/storage/s3_storage.go`）可作参照；注意其启动会 HeadBucket/CreateBucket（`:60-98`），同步桶客户端**不要**复用这段初始化副作用逻辑
+- 手机侧 S3 客户端只需 PUT/GET/LIST/DELETE；spike 确认 SigV4 可行后自研轻量 `s3.ts`（WebView fetch + 自实现 SigV4，或用成熟兼容库），否则按实测调整
+- **S3 LIST 强制全分页（D25，P1 正确性底线）**：两端所有 `LIST` 封装函数必须循环处理响应直到 `IsTruncated == false`，携带 `ContinuationToken`/`continuation-token` 拉取后续页并合并结果；支持 `start-after` 参数（用于手机 changes 增量 LIST）。**禁止**任何调用方直接拿单页 `Contents` 当全量结果使用
+- 凭据：桶级最小权限子账号密钥（限定 `ebk-sync` 桶前缀权限）；手机存 Keystore；daemon 存 chmod 600 配置或 macOS Keychain（不入 git）
 
-### 8.2 对象布局（P1）
+### 8.2 对象布局、key 与信封编码（v11 统一规范）
 
 ```
 ebk-sync/v1/
-├─ manifest.json                      # 协议版本、uid、设备注册（首启写一次）
-├─ outbox/<deviceId>/<12位零填充seq>.json  # 手机→Mac：待回放操作（v8 定长零填充 F3；含完整创建参数+临时ID）
-├─ acks/<deviceId>/<12位零填充seq>.json    # Mac→手机：回放结果 + ID 映射 + 两腿服务端时间 + serverTagIndexes（v8 零填充）
-├─ confirm/<deviceId>/<ts>.json       # 手机→Mac：已应用的 ackedSeqs 确认（v4，独立前缀，不混入 outbox/）
-├─ device_state/<deviceId>.json       # Mac→手机：{deviceId, maxReplayedSeq, updatedAt}（v8，D18：固定 key 覆写，供灾难重建恢复 seq 高水位；仅重建时 GET，无需 LIST）
-├─ changes/<13位毫秒ts>-<8位零填充batchSeq>.json   # Mac→手机：**快照逐表 diff** 的行信封批次（v6/v7/v8）
-│                                    #   批次信封 {batchSeq, rows:[{table, recordId, op, origin?, replayRef?, data}]}
-│                                    #   op: "upsert"（默认）| "delete"（硬删墓碑；P1 服务端全软删，用不到）
-│                                    #   凡属于某 seq 账本行 ID 集合且该 seq confirmed=false 的行（主腿/第二腿/
-│                                    #   tag_index/notes）均带 origin:"replay" + replayRef:"<deviceId>:<seq>"（D19）
-│                                    #   key 定长零填充；新旧与顺序一律按 batchSeq 数值比较（V7-3）
-└─ snapshot/bootstrap-<ts>.json.gz    # 全量快照（首启/灾难恢复）；信封内嵌 lastChangesKey 与 batchSeq
+├─ manifest.json                      # {v:1, uid, epoch, schemaVersion, bootstrapKey, updatedAt}（epoch 正常恒为 1，仅人工灾备重建时 +1）
+├─ outbox/<deviceId>/<12位零填充seq>.json  # 手机→daemon：待回放操作外层信封（见下）
+├─ acks/<deviceId>/<12位零填充seq>.json    # daemon→手机：回放结果 + 完整服务端行（见下）
+├─ confirm/<deviceId>/<13位毫秒ts>-<4位序号>.json  # 手机→daemon：已应用 ack 确认/放弃忽略通知（消费即删）
+├─ device_state/<deviceId>.json       # daemon→手机：{deviceId, epoch, maxReplayedSeq, updatedAt}（固定 key 覆写）
+├─ daemon_state.json                  # daemon 高水位：{epoch, lastIssuedBatchSeq, lastChangesKey, updatedAt}（固定 key 覆写）
+├─ changes/<12位零填充batchSeq>-<13位毫秒ts>.json  # daemon→手机：快照 diff 批次（batchSeq 在前，字典序 == 数值序）
+└─ snapshot/bootstrap-<13位毫秒ts>.json.gz   # 全量快照（gzip）；信封内嵌同轮快照游标与 epoch
 ```
 
-### 8.3 流程
+**信封 `data` 编码规范（changes、bootstrap、ack 内嵌完整行统一遵守，防序列化漂移与精度丢失）**：
+1. **键名**：行对象 `data` 的键一律用**服务端 SQLite/XORM snake_case 列名**（`transaction_id`、`tag_index_id`、`related_account_amount`、`transaction_time` 等），daemon 用显式列映射（与 `pkg/models` 一致，不用 map 随意拼驼峰）。
+2. **值类型**：
+   - 所有**语义为 ID 的列**（`uid`、`*_id`、`related_id`、`parent_account_id`、`default_account_id` 等 int64 ID 列）在 JSON 中一律为**十进制字符串**（防 JS >2^53 精度丢失）；手机写本地 SQLite INTEGER 列时以字符串绑定（SQLite affinity 转 64 位整数）；
+   - 非 ID 的整数列（`amount`、`related_account_amount`、`transaction_time`、`*_unix_time` 等，均在安全整数范围内）用 JSON number（NULL 为 `null`）；
+   - 布尔列（`deleted`、`hidden`、`scheduled_created` 等）用 JSON boolean（手机写 SQLite 时映射 1/0）；
+   - 普通文本列用 JSON string（NULL 为 `null`）；
+   - **两个 BLOB 特例（禁止 Go `[]byte` 默认 base64 编码）**：`transaction_notes.content` 与 `account.extend` 一律取数据库原始字节的 **UTF-8 字符串**放入 JSON string（`account.extend` 不做 `Marshal`/`Unmarshal` 重排键，直接原字节 `string(b)`，保证写回字节与哈希完全一致；为 NULL 时传 `null`）。手机写回本地 SQLite 时以 UTF-8 原样写入对应 BLOB/文本列，给前端 `notes` 字段时转 JS string。
+3. **行哈希与 `recordId`**：daemon 计算行 diff 哈希时对上述规范化后的 `data` 做 **canonical JSON 序列化（键名字典序排序）后 SHA-256**；`hash_delta` 与 `snapshot_row_hash` 存的就是这同一个哈希，与 PUT 到 changes 的 `data` 严格同源，不产生“序列化不同但哈希口径不同”的假差异。
+4. **行信封**：`{table, recordId, op, origin?, replayRef?, data?}`：
+   - `op: "upsert"`（默认，可省略但建议显式写）：含完整 `data`（软删行也是 `op:"upsert"` 且 `data.deleted=true`，手机照常 upsert 到本地保留墓碑）；
+   - `op: "delete"`：仅未来硬删墓碑用（P1 服务端全软删用不到），**不含或忽略 `data`**，手机执行物理 `DELETE`（绝不把空 `data` upsert 成空行）；
+   - `origin`/`replayRef` 按 D19 打两类之一（也可都不带）：
+     - **确知回放归属**：`origin:"replay"`，`replayRef:"<deviceId>:<seq>"`（对应 `replay_ledger` `success` 且 `confirmed=false` 的行集合，或 `in_flight.known_server_id` 非空请求的快照行集合），覆盖 `transaction` 主腿/第二腿、`transaction_tag_index`、`transaction_notes` 行；
+     - **归属未定的核查挂起**：`origin:"hold"`，`replayRef:"hold:<deviceId>:<seq>"`（对应 `in_flight` `state='unknown'` 且 `known_server_id` 为空时的快照候选行集合）；若某行已命中确知回放归属则优先用 `origin:"replay"`；
+     - 其余行不带 `origin`/`replayRef`（`account` 等表永不打这两类标）。注意：`origin` 与 `replayRef` 只存在于 changes 批次信封包装层，**不写入本地 SQLite 镜像表列**。
+
+**关键对象载荷字段**：
+- **`outbox/<deviceId>/<12位seq>.json`**：
+  `{ "v":1, "epoch":1, "deviceId":"...", "seq":123, "localId":"-1", "relatedLocalId":"-2" /*非转账为 null*/, "clientSessionId":"<uuid>", "createdAt":<unix秒>, "payloadHash":"<sha256>", "payload": { ...TransactionCreateRequest... } }`
+  - `payload` 严格对齐 `TransactionCreateRequest`（`models/transaction.go:165-181`）：`type`（API 1–4，禁 1 `MODIFY_BALANCE`）、`categoryId`（字符串，转账也带分类，注意服务端要求非 MODIFY_BALANCE `categoryId != 0` 见 `api/transactions.go:1530` 同规则校验）、`time`（**Unix 秒**）、`utcOffset`（分钟）、`sourceAccountId`、`destinationAccountId`（非转账 `"0"`）、`sourceAmount`、`destinationAmount`（非转账 0）、`hideAmount`、`tagIds`（字符串数组）、`pictureIds`（**恒 `[]`**）、`comment`、`notes`、`geoLocation`（可选）、`clientSessionId`（与外层一致）。`localId`/`relatedLocalId` **不放进 `payload`**，只放外层信封。
+- **`acks/<deviceId>/<12位seq>.json`**（`ack_body` 与账本持久化的字节一致）：
+  - 公共字段：`{ "v":1, "epoch":1, "deviceId", "seq", "status":"success"|"failed", "localId", "relatedLocalId", "serverId"?, "relatedServerId"?, "serverTransactionTime"?, "relatedServerTransactionTime"? }`（`deviceId/seq/localId/relatedLocalId` 由 daemon 从 outbox 外层信封读取回填；ID 与时间字段在 JSON 中除 `seq` 外统一用**十进制字符串**，`serverTransactionTime` 取完整行 `transaction_time` 而非 POST `time` 秒）。
+  - `status=="success"` 时额外包含：
+    - `serverTransaction`：主腿 `transaction` **完整行**（`data` 编码规范）；
+    - `relatedServerTransaction`：第二腿 `transaction` **完整行**（非转账 `null`）；
+    - `serverTagIndexes`：主腿下全部 `transaction_tag_index` **完整行数组**（每行 `data` 编码全字段，含 `tag_index_id, tag_id, transaction_id, transaction_time, created_unix_time, updated_unix_time` 等）；
+    - `serverNotes`：`transaction_notes` **完整行**（无则 `null`，`content` 为 UTF-8 字符串）。
+  - `status=="failed"` 时包含 `error: { "code":"before_balance_modification" | "server_rejected" | "confirmed_not_created" | ..., "errorCode":<int或null>, "message":"..." }`。
+  - `relatedServerId` 取快照主腿行的 `related_id`，`serverTransactionTime` 取快照主腿 `transaction_time`（不要取响应 `time` 秒字段，会小 1000 倍，M1/B2）。
+- **`confirm/<deviceId>/<13位ms ts>-<4位序号>.json`**：`{ "v":1, "epoch":1, "deviceId", "createdAt":<unix秒>, "ackedSeqs":[<int seq>,...], "ignoredSeqs":[<int seq>,...] }`（空数组可省略；只有至少一个数组非空时才 PUT 此对象）。
+- **changes 批次信封**：`{ "v":1, "epoch":1, "batchSeq":<int>, "rows":[<行信封>,...] }`（P1 只在 `diff` 非空时生成批次，不发空批次；`batchSeq` 必须与 key 前缀 12 位数字数值相等，daemon 写 `pending_batch` 前自检）。
+- **bootstrap 信封（gzip 压缩）**：`{ "v":1, "epoch":1, "batchSeq":<int>, "lastChangesKey":"<string或空>", "createdAt":<unix秒>, "tables": { "<table_name>": [ <完整行 data（编码规范同上）>, ... ] } }`（bootstrap 内行可不逐行包 `op`，统一视为 upsert 全量基线）。
+
+### 8.3 完整同步流程与协议要点（v11 定稿口径）
 
 ```
-（P1 手机无论在线离线，新交易都先写本地 SQLite 临时负数 ID + outbox（同一事务分配 seq = max_issued_seq+1 并更新 max_issued_seq）→ 再推 S3）
+【手机离线/在线新增（P1 恒本地写路径）】
+  本地 SQLite 单事务：分配负数临时 ID（MIN-1）与本地 transaction_time → 写临时 transaction/tag_index/notes
+  → max_issued_seq+1 写 sync_state 并作为 seq 插 outbox(status='pending', client_session_id, payload_hash, req_time_sec, payload)
+  提交后本地 UI 立即显示本地 Σ（不含网络等待）
 
-手机 PUSH: outbox 中 status='pending' 的行 → PUT outbox/<dev>/<12位零填充seq>.json → 本地置 status='pushed'
-daemon:   先拿 flock 单实例锁（拿不到立即退出本轮）→ LIST outbox/ → 按键解析数值 seq **升序排序**（F3）
-          → 查 state.db 回放账本去重 → 原子 INSERT in_flight(device_id, seq, req_time_sec, …) 认领
-            （主键冲突或本进程该 seq 上一 POST 未终结则跳过）→ POST API 回放（保序）
-          → 整批完成后统一一次快照读回（D14）→ 写账本（serverId / relatedServerId / 两腿时间 /
-            serverTagIndexes / ack_body / confirmed=false）→ 删 in_flight → PUT acks/<dev>/<12位零填充seq>.json
-          → DELETE outbox 对象 → 更新 device_state/<dev>.json（maxReplayedSeq = 该设备账本最大 seq）
-手机 PULL acks: LIST acks/<dev>/ → 按数值 seq 升序处理（F3）：成功 → 单事务 re-key（D13）+ id_map
-                + outbox status='acked'（**不删 deferred 行**，v7）；失败 → outbox failed + last_error，App 内提示（可重试/放弃）
-          → PUT confirm/<dev>/<ts>.json（ackedSeqs；daemon 据此清理 acks 并置 confirmed=true）
-daemon PUSH changes: Backup 快照 → 与上一轮快照**逐表按主键 diff**（含 deleted 变化，v6）
-          → 批次信封 {batchSeq, rows:[{table, recordId, op, origin?, replayRef?, data}]}
-          → 打标按 D19：凡在该 seq 账本行 ID 集合内且该 seq confirmed=false 的行统一带 origin:"replay" + replayRef
-          → **先 PUT changes 成功，再更新 state.db 快照指纹 / lastChangesKey**（v7，V7-2；打标无需另存状态，D19）
-手机 PULL changes: 必须在本周期 acks 应用完成之后 → 筛选 batchSeq > last_batch_seq 的新批次，按 **batchSeq 升序**处理（v7/v8）
-          → 遍历行信封，满足任一条件即跳过并写/更新 deferred_replay（(table_name, record_id) 唯一）：
-            ① origin=="replay" 且 isReplayPending(replayRef)（即对应 outbox.status != 'acked'）
-            ② (table_name, recordId) 已在 deferred_replay 且 isReplayPending(deferred.replay_ref)
-          → **单事务合并一次落库**（v8 统一流程与要点口径）：收集本轮未跳过的行 + 全部剩余 deferred 行
-            （不受条件②约束），按 (table_name, record_id) 合并去重取 **batch_seq 最大** 者（按其 batch_key GET 批次信封取 data），
-            在同一事务内统一 upsert + 删除已覆盖的 deferred 行 + 重算余额一次 + 推进 last_batch_seq 与 last_changes_key
+【手机 PUSH outbox】
+  先 GET manifest.json（If-None-Match 可 304）：若 manifest.epoch != sync_state.epoch → 执行 §8.4.2 情形 C（epoch re-bootstrap）后本轮不再推
+  本地 outbox 中 status='pending' 的行（按数值 seq 升序，仅本机 device_id）：
+    PUT outbox/<deviceId>/<12位seq>.json（信封 epoch=sync_state.epoch）→ HTTP 成功后本地事务置 status='pushed'
+    （若 PUT 成功但本地置 pushed 前崩溃：本地仍 'pending'，下轮重推同 key 同 seq 同 payload → daemon 账本/in_flight 拦截不重复回放，幂等安全）
+
+【daemon 单轮主流程（全程持 flock，严格按以下顺序执行）】
+  0. 启动/每轮入口先恢复 state.db 内部未决项（全程持 flock，确保无其他 daemon 进程存活）：
+     - 自检互斥：凡 replay_ledger 已存在的 (device_id, seq)，若异常残留在 in_flight 则直接删除该 in_flight（账本优先）
+     - 遗留 in_flight(state='posting')（上次进程遗留）：若 known_server_id 非空（说明之前已收到 HTTP 200，服务端必已建账）→
+       直接按 known_server_id 做一次 D14 快照读回，在 state.db 单事务写 success 账本 + 删 in_flight（自动闭环无需人工，发 ack 在步骤 3/5 统一做）；
+       若 known_server_id 为空（POST 响应未拿到）→ 改 state='unknown' 交步骤 1 只读快照查证
+     - state.db.pending_batch 非空 → 用其保存的固定 object_key 与固定 envelope_bytes 重新 PUT changes →
+       PUT 成功后在 state.db 单事务应用 hash_delta 到 snapshot_row_hash、更新 last_published_batch_seq/last_changes_key、删除 pending_batch
+       （若 PUT 失败则跳过后续 changes 发布步骤，本轮仍可做只读快照/回放结束收尾，但绝不发新 diff 批次）
+  1. 处理 in_flight 中 state='unknown' 且 known_server_id 为空的记录（§9.2.1 / D22）：只做 Backup 快照只读查证更新候选缓存（含 hold 打标数据源），
+     供人工确认；未收到人工指令前绝不自动 POST（known_server_id 非空的已在步骤 0 自动闭环或本轮内已转入账本）
+  2. 先分页 LIST confirm/（整个前缀全分页；因消费即删平时对象极少）→ 逐个 GET confirm 对象读取信封：核对信封 epoch == 当前 manifest.epoch
+     且外层目录 deviceId == 信封 deviceId（epoch 不符的旧纪元 confirm 直接 DELETE 清理、不触碰当前账本；deviceId 不符的记告警跳过不处理，防跨设备误确认）→ 对每个校验通过的 confirm 对象：
+     a. 在 state.db 单事务内：将 ackedSeqs ∪ ignoredSeqs 中 device_id == 信封 deviceId 且账本已存在的行 confirmed=true
+        （账本不存在的 seq 忽略不报错，幂等；绝不动其他 device_id 的行）→ 提交
+     b. DELETE 对应 acks/<信封deviceId>/<12位seq>.json（幂等）
+     c. 对 ignoredSeqs 额外 DELETE outbox/<信封deviceId>/<12位seq>.json（清理残留未回放 outbox）→ DELETE 该 confirm 对象
+  3. 回放 outbox（当前 epoch）：分页 LIST outbox/（全分页）→ 只保留能解析出 deviceId 与 12 位数字 seq 的 .json 对象 key（其余忽略告警）→
+     按 (deviceId, 数值 seq) 升序排列 → 对全列表先做一次 state.db 预过滤，得出本轮“待回放候选队列”：
+       - replay_ledger 已有该 (deviceId, seq) → 不入回放队列；顺手 DELETE 桶内残留 outbox 对象（ack 存在性由步骤 5 D15 统一保证）
+       - in_flight 已有该 (deviceId, seq)（unknown/posting）→ 不入回放队列；若 state='unknown' 顺手 DELETE 桶内 outbox 防堆积（参数已在 in_flight）
+       - 都未命中 → GET outbox 对象校验外层 epoch == 当前 epoch（不等则跳过并告警，不跨纪元回放）且 seq/deviceId 与 key 一致 → 加入本轮待回放候选队列
+     然后按队列顺序执行一次 §7.3 第 3 点的批次回放流程（队列内部逐项原子 INSERT in_flight(state='posting', ...) 认领，PK 冲突跳过该项；
+     保序串行逐笔 POST，遇 unknown 立即中止后续新 POST）→ 本轮内存成功列表统一一次 D14 快照读回 → state.db 单事务写账本删 in_flight →
+     PUT acks → 写 device_state → DELETE 对应桶内 outbox（失败项与 unknown 项按 §7.3 第 3 点各自规则独立收尾）
+  4. 生成并发布 changes（D8/D19/D21）：
+     - 若 state.db.pending_batch 仍非空（步骤 0 的 PUT 未成功）→ 跳过本步（不累积新批次，下轮先重发旧 pending_batch）
+     - Backup 快照 S_now → diff(snapshot_row_hash, S_now)（按各表 PK 列与规范化行哈希比较；新增/哈希变 → upsert，行消失 → op:'delete'）
+     - diff 为空 → 不发新批次、不推进指纹；直接进入步骤 5
+     - diff 非空 → 按 D19 生成打标映射（确知回放行集合打 origin:'replay' + replayRef '<dev>:<seq>'；
+       unknown 且 known_server_id 为空的候选行集合打 origin:'hold' + replayRef 'hold:<dev>:<seq>'；前者优先）→
+       state.db 单事务：分配 batchSeq = last_issued_batch_seq + 1、生成 key changes/<12位batchSeq>-<13位ms ts>.json、序列化 envelope_bytes、
+       计算 hash_delta，写入 pending_batch(batchSeq, object_key, envelope_bytes, hash_delta_json) 并更新 last_issued_batch_seq → 提交 →
+       PUT object_key（内容为固定 envelope_bytes）→ PUT 成功后在 state.db 单事务：应用 hash_delta 到 snapshot_row_hash、
+       更新 last_published_batch_seq = batchSeq 与 last_changes_key = object_key、删除 pending_batch → 提交；
+       同时更新桶内固定 daemon_state.json（lastIssuedBatchSeq = 当前 state.db last_issued_batch_seq，可在 PUT changes 前一并写，超前允许）
+  5. D15 ack 补发（账本驱动）：分页 LIST acks/（全前缀或按设备前缀汇总）→ 对 replay_ledger 中所有 confirmed=false 的行，
+     若其 acks/<dev>/<12位seq>.json 不在本轮 LIST 完整集合中 → 用账本持久化的 ack_body 重新 PUT（成功/失败 ack 均按此恢复桶内可见性）
+
+【手机 PULL acks（每个同步周期必须先于 PULL changes）】
+  前提 epoch 已核对一致。LIST acks/<本机 deviceId>/（全分页）→ 解析 key 得数值 seq 按数值升序排列 → 逐个 GET ack：
+    - 信封 epoch 不等于 sync_state.epoch → 跳过并告警（旧纪元 ack 不应用到新纪元状态）
+    - 按 §7.3 第 4 点“入口幂等 + 单事务删插 re-key（或 failed 状态更新）+ pending_confirm=1（不删 deferred）”处理
+    - 单个 ack 失败（如校验异常）只回滚该条本地事务并记日志，不阻塞后续 seq 处理
+
+【手机 PULL changes + deferred 合并补应用（必须在当轮 acks 应用完成之后）】
+  1. 分页 LIST changes/：当 sync_state.last_changes_key 非空时带 start-after = last_changes_key；为空字符串/null 时省略 start-after 从首批开始分页读完 →
+     从 key 解析 12 位 batchSeq，筛选 batchSeq > sync_state.last_batch_seq，按数值 batchSeq 升序排序得到候选新批次 key 列表（批次不可变，key 含唯一 batchSeq）
+  2. 逐个 GET 候选批次信封（只保留信封 epoch == sync_state.epoch 的批次；若遇旧 epoch 批次直接忽略其行，游标也不采用其 key——同 epoch 正常递增时不会遇到）：
+     按 batchSeq 升序遍历有效批次行信封，同时记下每行 (table, recordId) 所属有效批次的 batchSeq/batchKey：
+     满足任一条件即“跳过”——不放入本轮直接落库集，并 UPSERT deferred_replay 单行：
+       ① (row.origin == 'replay' || row.origin == 'hold') 且 isPendingRef(row.replayRef) 为 true
+       ② (row.table, row.recordId) 已在 deferred_replay 且 isPendingRef(当前 deferred 行的 replay_ref) 为 true
+     写入/更新 deferred_replay 规则：
+       - 新插入（只可能由条件①产生）：{table_name, record_id, batch_key=当前批次 key, batch_seq=当前批次 batchSeq, replay_ref=row.replayRef, created_at}
+       - 已存在行：仅更新 batch_key = 当前批次 key、batch_seq = 当前批次 batchSeq；replay_ref 保持原 deferred 行的 replay_ref 不变
+         （条件①的 replayRef 对同一 deferred 来源恒定；条件②命中的后续无标记编辑或不同来源标记行都沿用原关联 ref 来判定释放时机——
+           补充说明：若 deferred 原为 hold: 挂起 ref，后续确认绑定 re-key 后本地 outbox 变 acked，hold: 的 isPendingRef 同样变 false 释放，语义一致）
+     其余未跳过的行放入本轮“未跳行集合”（携带该行的 batchSeq 与 batchKey；op='delete' 同样参与按 batch_seq 合并）
+  3. 计算补应用集 = deferred_replay 中全部满足 !isPendingRef(r.replay_ref) 的行（遍历 SQL 查出后在内存按谓词过滤或逐行判断；
+     注意：这里检查的是 deferred 行自己的 replay_ref 当前是否还 pending，不是条件②）
+  4. 将“本轮未跳行集合”与“补应用集”合并：按 (table_name, record_id) 为键，仅保留 batch_seq 最大的一份
+     （batch_key 取胜出行所属批次的 key；若补应用集胜出的行指向旧批次 N 而本轮新批次也有该行且 batch_seq 更大，则新批次胜出，绝不回退）
+  5. 事务外取数：对合并结果按 batch_key 去重分组，GET 每个需要的批次信封（包括上面第 2 步已 GET 过的新批次可直接复用缓存，旧 deferred 批次才额外 GET），
+     按 (table, recordId) 从对应信封 rows 中取出完整行对象（含 op 与 data）。若任一所需批次 GET 失败或在信封里找不到该 recordId：
+       → 本轮 changes 落库整体放弃，不开写事务、不删 deferred、不推进 last_batch_seq/last_changes_key（下轮自动重试）
+  6. 单个短 SQLite 写事务统一落库：
+     - 对每个待应用项：op=='upsert' → 按主键 UPSERT 完整行到对应镜像表；op=='delete' → 按主键物理 DELETE
+     - 同事务删除本次已成功应用的项所对应的 deferred_replay 行（DELETE FROM deferred_replay WHERE (table_name, record_id) IN 本次落库键集合；
+       另外兜底：凡是本轮以“未跳行”身份直接 upsert 的 (table_name, record_id)，若 deferred 里还有它的旧行也一并同事务删除）
+     - 失效并重算本地 Σ 缓存一次
+     - 若本轮处理了有效新批次：推进 last_batch_seq = 本轮处理的有效批次（epoch == sync_state.epoch）中的最大 batchSeq，last_changes_key = 该最大 batchSeq 批次的完整 key（若本轮无有效新批次只做了补应用，游标保持不变）
+     → 提交
+
+【手机 PUSH confirm（在当轮 acks 应用之后执行，可与 changes 同周期末尾或 acks 后立即做）】
+  查询本地 outbox WHERE pending_confirm = 1：
+    - 若为空 → 不 PUT 任何 confirm 对象（无空确认）
+    - 非空 → ackedSeqs = 其中 status IN ('acked', 'failed') 的行的 seq 列表；ignoredSeqs = 其中 status == 'abandoned' 的行的 seq 列表
+      （'failed' 行放入 ackedSeqs 表示“失败 ack 也已在本地落库、桶内失败 ack 对象可清理”，daemon 对账本存在行置 confirmed=true 并删 acks，不改变本地 status）
+    → PUT confirm/<deviceId>/<13位ms ts>-<4位随机/自增>.json（含 epoch）→ PUT HTTP 成功后开本地单事务：
+      仅对本次上报且当前 status 仍与上报时一致的 outbox 行清 pending_confirm = 0
+      （若在上报后又变为新状态则保留 1 下轮再确认，安全）
 ```
 
-要点：
-- **请求数**：每次同步 = 几个 LIST + 仅新增对象的 GET/PUT。成本≈0 的前提是增量（审核 B1 修正）
-- **顺序（v8，F3）**：`outbox` key 虽用 12 位零填充 seq，但 S3 LIST 后仍须**按解析出的数值 seq 升序排序回放**（不依赖 LIST 返回顺序，转账与时间顺序依赖）；手机 LIST acks 后同样按数值 seq 升序应用；changes 按 **`batchSeq` 数值升序**应用（key 仅作对象定位）
-- **手机不改旧记录**（P1），故 changes 直接覆盖、无需合并——冲突面≈0
-- **changes 生成方式（v6，审核 B1）**：**快照逐表按主键 diff**（行内容哈希，含 `deleted` 列），不再用 `UpdatedUnixTime > watermark`——后端所有软删都不 bump `updated_unix_time`，时间戳扫描抓不到墓碑，秒级严格 `>` 还漏同秒写入；watermark 只作内部状态展示
-- **回放失败路径（v8 修正口径，F4）**：撞 `UNIQUE(uid, transaction_time)`（`transaction.go:129,134`）时服务端尝试按 `sameSecondLatest + 1` 顺延一次（`transactions.go:2787-2829`）；**仅当冲突重试时 `sameSecondLatest == +998`** 返回 `ErrTooMuchTransactionInOneSecond`（`:2815-2816`），若 `+999` 已占导致顺延到下一秒 `+1000` 且该位置二次插入再撞行则返回通用 DB 错误（`:2822-2824`，详见 §7.5）。分类/账户已删、参数校验失败等 → ack 携带错误码 → outbox failed → App 内人工处理（改时间重试/放弃）。daemon 不静默丢弃
-- **ack 丢失兜底（v6 修正，审核 M2 / D15）**：**不依赖 outbox 重传**（outbox 对象回放后已删除、手机 `pushed` 行不再 PUT）。账本持久化完整 `ack_body` + `confirmed`；每轮用 LIST acks 结果判断对象是否仍在，缺失且 `confirmed=false` → 直接从账本重发；收到 `confirm/` 后置 `confirmed=true`
-- **同步周期顺序（v3 新增，审核 R1）**：手机每个同步周期**必须先拉并应用 acks，再应用 changes**
-- **changes 跳过规则（v8 修正，F7）**：统一谓词 `isReplayPending(replayRef)` = 从 `replay_ref`（`<deviceId>:<seq>`）解析 `seq` 查本地 `outbox`，`status != 'acked'`（因 re-key 与置 `status='acked'` 同一事务提交，`status != 'acked'` ⟺ 未完成 re-key）。满足**任一**条件即跳过并写入/更新 `deferred_replay`（`(table_name, record_id)` 唯一）：① 行信封 `origin=="replay"` 且 `isReplayPending(replayRef)`——**对任何表的行都生效**（主腿、第二腿、`transaction_tag_index`、`transaction_notes`），这是消除 re-key 撞 PK 的关键；② `(table_name, recordId)` 已在 `deferred_replay` 且 `isReplayPending(deferred.replay_ref)`。**其余记录进入下方的合并 upsert**（含已 acked 记录的重投递、后续在线编辑）。**禁止**"命中 `id_map.server_id` / `outbox.server_id` 永久跳过"（窗口期失效、ack 后吞编辑）。补应用本身始终遍历 `deferred_replay` **全部剩余行**、不受条件②约束（V7-1）。
-- **deferred 行更新（v5，v6/v7 扩充）**：条件 ② 命中时把该行 `batch_key` / `batch_seq` 更新为**最新批次**（v7：按 `batchSeq` 数值比较）；主键为 `(table_name, record_id)`，每条记录至多一行（B4），用 UPSERT 覆盖单行而非追加
-- **`origin:"replay"` + `replayRef` 打标规则（v8 修正，F6 / D19）**：凡在该 seq 账本行 ID 集合内（主腿、第二腿、全部 `tag_index`、`notes`）且该 seq **`confirmed=false`** 的行，**每次**进入 changes 批次（包括 V7-2 崩溃重发的新批次）都携带 `origin:"replay"` 与同一个 `replayRef:"<deviceId>:<seq>"`；该 seq `confirmed=true` 后不再打标。**不维护独立的“已打标”布尔状态**（旧 `replay_marked` 标志废弃），打标完全由账本行 ID 集合 + `confirmed` 推导，因此打标与快照指纹更新不存在跨状态窗口。若窗口内发生在线编辑，其新行虽仍带 replay 标被未 ack 手机跳过，但 `deferred_replay` 会记录/更新其最新 `batch_seq`，补应用时拉到最新版本落库，不丢编辑。`account` 行不打 replay 标，正常参与 upsert。
-- **补应用（v4，v7 修正，审核 B4 + V7-1）**：跳过不是丢弃；`deferred_replay` 只存 `(table_name, record_id, batch_key, batch_seq, replay_ref)` **不存行数据**，完整行必须按 `batch_key` 回 GET 批次信封。**re-key 阶段不得删 deferred 行**（v6 的第⑤步会删掉尚未补应用的行 → 乱序路径下 `transaction` 两腿与 `notes` 的服务端字段永久缺失）。正确做法：补应用遍历 `deferred_replay` **全部剩余行**（**不受条件②约束**），与本轮新批次按 `(table, recordId)` 合并去重、保留 `batch_seq` 最大的一份，GET → upsert → **同事务删除这些 deferred 行** + 重算余额 + 推进 `last_changes_key`；任何正常 upsert 命中 `(table, recordId)` 时同事务删除其 deferred 行
-- **指纹与 `batchSeq` 持久化顺序（v8 修正，V7-2 + F6）**：`diff(S_{n-1}, S_n)` → **先在 state.db 分配并持久化单调递增的 `batchSeq`（允许跳号、绝不复用号）** → **PUT changes 成功** → **再更新 state.db 的上一轮快照指纹 / `lastChangesKey`**。`batchSeq` 先落库保证即使 PUT 成功但后续崩溃，重发也会拿一个更大的 `batchSeq`（手机只按 `batchSeq` 判新旧与推进游标，跳号无害、重号危险）；快照指纹后落库保证若 PUT 失败/未执行，下轮旧指纹还能 diff 出这批变更。若 PUT 成功但指纹更新前崩溃 → 下轮用旧指纹重发（可能含同样变更、也可能因中间新编辑而多出几行）：手机按 `(table, recordId)` 幂等 upsert、游标只前进不后退，且因打标由账本 `confirmed=false` 推导（D19），重发批次**仍带 `origin:"replay"` + `replayRef`**，不丢跳过保护。
-- **batchSeq 与定长 key（v7，审核 V7-3）**：批次信封带单调递增 `batchSeq`（daemon `state.db` 持久化自增），changes key 用定长零填充格式；手机推进 `last_batch_seq`（并同步记录 `last_changes_key`）、比较 deferred"最新"、筛选/决定应用顺序**一律用 `batchSeq` 数值**，不依赖 key 字典序（否则 `...-9.json` 与 `...-10.json` 会判反，重新引入版本回退）
-- **ack 载荷（v3，v6 扩充）**：`{deviceId, seq, status, localId, serverId, serverTransactionTime, relatedLocalId, relatedServerId, relatedServerTransactionTime, serverTagIndexes: [{tagIndexId, tagId, transactionId, transactionTime}], error?}`——`relatedServerId` 与 `serverTagIndexes` **必须来自回放后的快照读回**（D14），POST 响应里没有；`serverTransactionTime` 取快照 `transaction_time` 或响应 `timeSequenceId`，**不要**取响应的 `time`（秒，会小 1000 倍）
-- **acks 清理（v4 修正，审核 V2）**：手机应用 ack 后 PUT **独立前缀** `confirm/<deviceId>/<ts>.json`（仅含 `ackedSeqs`，无操作），daemon 据此删除对应 `acks/<dev>/<12位零填充seq>.json` 并置 `confirmed=true`；**不依赖"有新一轮 outbox 推送"**（否则无新账时永不清理）；确认对象**不要**混进 `outbox/`（会破坏"按 seq 顺序回放"的解析假设）
-- changes 日志保留策略：P1 全保留（量小）；P2 compaction
+**协议要点（与上面流程块同效力，消除歧义）**：
 
-### 8.4 首次引导与灾难重建（v8 修正）
+- **统一谓词 `isPendingRef(ref)`（写死，D11——跳过条件①、条件②、补应用过滤三处共用这一个函数）**：
+  ```text
+  输入 ref（非空字符串；deferred.replay_ref 与信封 replayRef 都走此函数）
+  若 ref 以 "hold:" 开头：
+    body = 去掉前 5 个字符后的子串
+    按最后一个 ':' 分割 body 得到 (refDev, seqStr)；分割失败/refDev 为空/seqStr 非正整数 → 记告警并返回 false
+    若 refDev != sync_state.device_id → 返回 false
+    查本地 outbox WHERE seq = 十进制整数(seqStr)：
+      查到行 → 返回 (row.status == 'pending' || row.status == 'pushed')  // 只有仍在推送/核查未决中才挂起；acked（已绑定 re-key）或 failed（已退回失败）立即释放
+      查不到 → 返回 false
+  否则（普通回放 ref，格式 "<deviceId>:<seq>"，deviceId 不含 ':'）：
+    按最后一个 ':' 分割 ref 得到 (refDev, seqStr)；无 ':'、refDev 为空或 seqStr 非正整数 → 记告警并返回 false
+    若 refDev != sync_state.device_id → 返回 false
+    查本地 outbox WHERE seq = 十进制整数(seqStr)：
+      查到行 → 返回 (row.status != 'acked')   // 真回放行：未 re-key 完成前保持跳过；re-key 与置 acked 同事务完成
+      查不到 → 返回 false
+  ```
+  说明：真 `origin:"replay"` 行只属于服务端已成功落库的 seq（账本 `success` 或 `in_flight.known_server_id` 已拿到 HTTP 200 的 ID），这类 seq 在手机上只会收到 success ack（不会先变 `failed`），故 `status != 'acked'` 精确等价于“尚未 re-key”；`hold:` 只挂在归属未定候选上，一旦核查结论出来（无论绑定成功 ack 还是退回失败 ack）都立即释放。
+- **顺序（D17/V7-3）**：`outbox` 由 daemon 按 `(deviceId, 数值seq)` 升序回放；手机 `acks` 按数值 `seq` 升序应用；`changes` 按 `batchSeq` 数值升序处理；deferred 合并“最新”与版本比较一律用 **`batchSeq` 数值**，绝不比较 key 字符串大小（changes key 虽然 `<12位batchSeq>` 在前字典序已等于数值序，仍统一用 `batchSeq` 字段/解析数值做判断）。
+- **S3 LIST 全分页（D25）**：两端所有 LIST 必须读到 `IsTruncated == false`（含 `outbox/`、`acks/`、`changes/`、`confirm/`）。手机 changes 增量 LIST 带 `start-after = last_changes_key`，因 changes key 以 12 位零填充 `batchSeq` 开头且 `batchSeq` 严格递增不复用（含 `pending_batch` 重发同 key），新批次 key 字典序恒大于旧 `last_changes_key`，与 NTP 时钟回拨无关（`<13位ts>` 仅作尾部可读后缀，不影响排序与 `start-after` 正确性）。
+- **重试与人工处理路径（D23/D20/D22）**：
+  - 手机 `PUSH` 只推 `status='pending'` 的行；`pushed`/`failed`/`acked`/`abandoned` 均不由 PUSH 重传。`pushed` 行若 daemon 未收到/未处理（例如桶里 outbox 对象被人为删了且 daemon 无账本记录），P1 提供同步页“重置未确认推送”人工按钮（仅对同步页确认 daemon 端无对应 `in_flight`/`replay_ledger` 疑虑时重置为 `pending` 重推——或更简单：不开放手动重置 `pushed`，`pushed` 超过阈值时间由 UI 提示查看 daemon 同步状态/`unknown` 核查，杜绝绕过账本重推；**P1 写死不提供自动或一键重推 `pushed`**，桶内 outbox 因网络重推本身已由 PUSH `pending` 幂等覆盖保证不丢）。
+  - 确定性 `failed`（仅 4xx JSON 拒绝或 `unknown` 经人工确认未入账后退回 `failed`）：手机本地标 `failed`，App 展示错误码与原因文案（`ErrTooMuch`、`before_balance_modification`、分类/账户已删、`TransactionEditScope` 时间范围限制、token 配置错误等），提供“改时间/参数重试”（D23 新 `seq` 沿用 `local_id`）或“放弃”（D23 删临时行）。`before_balance_modification` 提供一键建议时间 `max(原时间秒, floor(最晚MODIFY_BALANCE.transaction_time/1000)+1)` 供用户确认，不自动改。
+  - `unknown`：手机本地 `outbox` 保持 `pushed`（UI 显示“同步核查中，请勿重复记账”），由 daemon 同步状态页（P1 简版网页/CLI 状态输出 + 手机同步页提示）展示 `in_flight` 候选供用户确认（§9.2.1）；`unknown` 状态不允许在手机上直接重试或放弃。人工在 daemon 侧确认“已入账”后正常发 success ack 让手机 re-key；人工确认“未入账并退回手机失败”后 daemon 写 `failed` 账本并发 `code='confirmed_not_created'` 的失败 ack，手机收到后把该 `pushed` 行转为 `failed`（仍不删 `X1`，走 D23 重试/放弃）。
+- **打标与 `state.db` 状态联动（D19）**：`origin:"replay"` 严格只打给确知属于某次成功回放的行（`replay_ledger` `status='success'` 且 `confirmed=false` 的 `row_ids` ∪ `in_flight.known_server_id` 非空行在快照中的对应行集合）；`origin:"hold"` 只打给 `state='unknown'` 且 `known_server_id` 为空的未决请求经快照查证的候选行集合（`replayRef` 用 `hold:` 前缀与真回放区分）。打标在生成 `pending_batch` 时一次写入 `envelope_bytes`，崩溃重发 PUT 同一字节不丢标；新批次则按当前最新 `state.db` 状态计算（候选核查解除后旧 `hold` 批次已在手机跳过由 deferred 的 `isPendingRef` 释放机制兜住，新批次不再打 `hold` 正常下发）。`account` 等其他镜像表行不打这两类标，正常参与合并 upsert（`account.balance` 是服务端对照列，覆盖它不影响本地恒显 Σ 的 D5 口径）。
+- **P1 `changes/` 保留与 deferred 依赖**：P1 `changes/` 对象全保留不删除（保证 deferred `batch_key` 指向的旧批次永远可 GET）。P2 做 compaction 前必须先保证所有在线设备已确认推进（或 compaction 生成物化快照并把最低可用 `batchSeq` 写入 `manifest.json`，设备落后则走快照重建而非逐批 GET 已删批次），届时再改保留策略。
 
-1. daemon 首跑：Backup 快照 → 全量导出 `snapshot/bootstrap-<ts>.json.gz`，**信封内嵌该快照对应的 `lastChangesKey` 与 `batchSeq`**（取值 = 导出该快照所依据的那一轮快照状态对应的已发出最大 `batchSeq`，确保 `batchSeq` 大于它的增量能把快照无遗漏追到最新——宁可重叠幂等重放，不可跳过）
-2. 手机首启：扫 daemon 生成的配置二维码（桶/端点/AK/SK，避免手敲与聊天记录泄露）→ 拉快照建库 → **`last_changes_key` 与 `last_batch_seq` 均只从快照信封初始化**（绝不取当前 LIST 到的最新 key，M3），`max_issued_seq` 从 `device_state` / 未回放 outbox 恢复（见第 3 步；纯新设备首启为 0）
-3. 之后只走增量。**换机/库损坏重建（v8，F2）**：
-   - 重建前若本地可读，导出全部 `outbox` 行与 `sync_state`（含原 `device_id`、原 `seq`、`max_issued_seq`）；未回放 outbox 重建后**原样导回原 `device_id` 与原 `seq`**（`replayRef` 是 `<deviceId>:<seq>`，换号会与桶内对象及 daemon 账本对不上）；
-   - **即使本地完全丢失、或所有旧账早已 ack 清理**，重建时也必须先 **GET 固定 key `device_state/<deviceId>.json`** 拿到 daemon 账本的 `maxReplayedSeq`（同时可对照 daemon 侧未清理的 outbox LIST 最大 seq）；
-   - 将 `sync_state.max_issued_seq` 初始化为 **`max(本地保留的 max_issued_seq, device_state.maxReplayedSeq, 导回 outbox 的最大 seq) + 安全余量（如 100）`**，从此新记账用 `max_issued_seq + 1` 在同一事务分配，**绝不复用任何历史 seq**；
-   - 导回原样未回放 outbox 并先重推（其原 seq 小于新 `max_issued_seq`，与后续新账互不冲突），再按快照内嵌 `batchSeq` 拉增量追平。
+### 8.4 首次引导、灾难恢复与 `epoch` 重建（v11 重写）
 
-### 8.5 容量与成本（v2 诚实口径）
+#### 8.4.1 同源 bootstrap 导出与手机首启（D16）
 
-七牛官方口径（审核查阅，2026-12-28；两处文档对外网流出免费额度口径不一致，按保守取"无免费额度"）：
+- **`manifest.json` 初始化**：daemon 首次运行时若桶内无 `manifest.json`，写入 `{v:1, uid:<本账号uid字符串>, epoch:1, schemaVersion:1, bootstrapKey:"", updatedAt:<unix秒>}`（固定 key 覆写，之后仅 `bootstrapKey` 更新或人工灾备改 `epoch` 时写）。桶内已有 `manifest` 时**沿用其 `epoch` 绝不重置为 1**。
+- **daemon 导出同源 bootstrap 的固定顺序（全程持 `flock`）**：
+  1. 先确保 `state.db.pending_batch` 已清空（有遗留则按 §8.3 步骤 0 用原 key 原字节 PUT 并提交 `snapshot_row_hash` 与游标后才继续）；
+  2. 新做一份 Backup 快照 `S_boot` → 对 `S_boot` 执行一次标准 diff 发布（与 §8.3 步骤 4 完全相同：若 `diff(snapshot_row_hash, S_boot)` 非空 → 分配新 `batchSeq = k` 落 `pending_batch` → PUT changes(k) 成功 → 同事务应用 `hash_delta` 到 `snapshot_row_hash`、更新 `last_published_batch_seq = k` 与 `last_changes_key`、删 `pending_batch`；若 diff 为空 → `S_boot` 与 `snapshot_row_hash` 本就一致，不生成新批次，`last_published_batch_seq` 与 `last_changes_key` 保持上一已发布值）；
+  3. **用内存中这同一份 `S_boot`（严禁再调一次 Backup 另取状态）**序列化为 bootstrap 信封并 gzip：`batchSeq = 当前 last_published_batch_seq`、`lastChangesKey = 当前 last_changes_key`、`epoch = manifest.epoch`、`tables = S_boot` → `PUT snapshot/bootstrap-<13位ms ts>.json.gz` 成功 → 更新 `manifest.json` 的 `bootstrapKey` 为该 key 并 PUT `manifest.json`（`epoch` 不变）；
+  4. bootstrap PUT 失败不改变任何 `state.db` 指纹（指纹在第 2 步已正确推进到 `S_boot`，与桶内已发出的 changes 批次仍保持一致），下轮重新走本流程导出即可，幂等安全。
+  - 不变式证明：`S_boot` 的字面内容 == 游标 `batchSeq` 所对应已发布快照状态（第 2 步刚把 `snapshot_row_hash` 推进到 `S_boot`，游标即 `last_published_batch_seq`）。因此：新手机导入 `S_boot`、游标置 `batchSeq` 后拉 `batchSeq' > batchSeq` 的新批次正好衔接；旧手机游标 `< batchSeq` 会正常拉到中间已发布批次（含第 2 步刚发的批次 k）幂等 upsert 到 `S_boot`，两类设备都收敛。
+- **手机首次引导建库**：
+  1. 扫 daemon 生成的配置二维码（桶名/区域 endpoint/AK/SK/初始 `deviceId`/`uid`；避免手敲和聊天记录泄露）→ 本地生成并持久化本机 `device_id`（二维码给 `deviceId` 则用它，首台手机固定即可；要求不含 `:`）；
+  2. GET `manifest.json` → 校验协议版本 `v`/`schemaVersion` 与 `uid` → 按 `bootstrapKey` GET bootstrap `.json.gz` 解压；
+  3. 单事务写入本地 10 张镜像表（`data` 编码按 §8.2 解码，ID 字符串绑定 SQLite INTEGER）并重建 `sync_state`：`device_id` = 本机 deviceId、`epoch` = **信封 `epoch`**、`last_changes_key` = **信封 `lastChangesKey`**、`last_batch_seq` = **信封 `batchSeq`**（两者只从快照信封读取，绝不取当前 LIST 最新 key，M3）、`bootstrap_done=1`；
+  4. 初始化 `max_issued_seq`：纯新设备为 0；属于换机/重建恢复则按 §8.4.2 规则抬升。完成后才对外提供本地读写（`dbReady` resolve）。
+
+#### 8.4.2 手机端灾难恢复（区分整库恢复、全新安装与 `epoch` 重置）
+
+**通用高水位恢复（任何保留 `device_id` 的恢复路径都要做）**：
+- 先 GET 固定 key `device_state/<deviceId>.json`（**404 按 `maxReplayedSeq = 0` 处理**，不中断）；
+- 分页 LIST `outbox/<deviceId>/`（防未清理 outbox 的最大 `seq`）；
+- 若本地可读/有导出，取本地 `sync_state.max_issued_seq` 与导回 outbox 最大 `seq`；
+- 将 `sync_state.max_issued_seq` 初始化为 **`max(本地保留 max_issued_seq, device_state.maxReplayedSeq, 桶内或导回 outbox 的最大 seq) + 安全余量 100`**，此后新记账用 `max_issued_seq + 1` 同事务分配，**绝不复用任何历史 `seq`**（桶里删过的 outbox 历史 seq 一定 ≤ `device_state.maxReplayedSeq`，因 D18 先写 `device_state` 再删 `outbox`）。
+
+**情形 A：本地 SQLite 整库文件级备份恢复（本地临时行仍在）**：
+- 直接整库恢复本地 SQLite 文件（临时 `transaction` 行及 `related_id` 互指、临时 `tag_index`、`notes`、`outbox`、`id_map`、`sync_state`、`deferred_replay` 全部随库回来）→ 不手工清 `deferred`；
+- 先核对桶内 `manifest.epoch`：等于本地 `epoch` → 执行通用高水位恢复抬升 `max_issued_seq` → 正常 PULL acks / PULL changes 收敛（本地临时 `X1` 在，收到 ack 走 §7.3 re-key **分支 A**；若期间某 seq 已被 daemon 回放且账本已 `confirmed`，D15 不再重发 ack 但 `Y1` 已由 changes/bootstrap 同步或本地仍在——注意：若整库备份早于 ack、而恢复时该 ack 已被清理且 `Y1` 已由后续快照同步进 changes，则本地 `X1` 可能未收到 ack 而残留。为此补一条**无 ack 时的本地孤儿临时行兜底核对**：恢复后若某 `outbox.status='pushed'` 的行超过一轮同步仍未收到 ack，且桶内 `outbox/<dev>/<seq>.json` 与 `acks/<dev>/<seq>.json` 均已不存在，App 同步页提示用户在“云端已同步账目”中核对是否已存在对应金额/时间交易：若已存在 → 用户点“关联已有服务端记录”（从列表选 serverId，本地执行按 `X1 → 选定 serverId` 的单事务删临时行/补 `id_map`/置 `acked` 并 `pending_confirm` 无需再确认）或走人工放弃清理——P1 不自动按字段猜绑，提供人工点选即可彻底兜底）。若 `manifest.epoch` 不等 → 按情形 C 处理。
+
+**情形 B：全新安装（本地完全丢失，只能从 bootstrap + 桶内对象重建，`manifest.epoch` 未变）**：
+- 先按 §8.4.1 第 2–4 步拉 bootstrap 建库（沿用原 `device_id` 以恢复原 seq 连续性）并执行通用高水位恢复 `max_issued_seq`；`epoch`、`last_changes_key`、`last_batch_seq` 从 bootstrap 信封读取；
+- **重建本地 `outbox` 中未确认的远端任务**：分页 LIST `outbox/<本机 deviceId>/`（全分页），对每个桶内仍存在的 outbox 对象 GET 读取外层信封（含 `epoch`、`seq`、`localId`、`relatedLocalId`、`clientSessionId`、`payload`）→ 在本地 `outbox` 表按原 `seq` 原样插入（`local_id`、`related_local_id`、`client_session_id`、`payload`、`payload_hash`、`req_time_sec` 均取对象原值，`status='pushed'`、`pending_confirm=0`；若本地已有同 `seq` 行跳过不覆盖）→ **不在本地 `transaction` 镜像表伪造 `X1` 临时行**（由 PUSH 是否重推：桶内对象已存在，`status='pushed'` 不会重推；daemon 若尚未处理桶内该 outbox 自然会 LIST 到并回放，若 daemon 已回放且已写账本只是还没 PUT ack，D15 会从账本补发 ack——两种路径手机都会收到 ack）；
+  - 若用户本地另有未导出的 `pending` 草稿（从未推上桶，桶里也没有）：全新安装无法找回纯内存未落盘数据，但**本地文件备份里有**的场景应走情形 A 整库恢复；若有导出的 `outbox` 行，可一并导回（保留原 `device_id` 与原 `seq`，若该 `seq` 小于当前 `max_issued_seq` 也没关系——它是显式 `seq` 的已有行而非新分配，桶内 key 不冲突，daemon 按 `(deviceId, seq)` 处理；`status` 按导出原值非终态置 `'pending'` 推一次后转 `'pushed'`）。重申：**导回的是 outbox 任务行，不改已抬高的 `max_issued_seq` 下限**（新任务仍从抬高后的 `max_issued_seq+1` 分配）。
+- **UI 展示与 ack 落库**：对上述“本地 `outbox` 有任务但本地 `transaction` 无 `local_id` 临时行”的条目，在 App 同步状态页单独显示为“从云端恢复的待同步任务”（金额/账户/时间从 `payload` 展示，**不计入本地已镜像流水 Σ**，避免与已回放进快照的交易重复算钱）；对应 ack 到达时走 §7.3 re-key **分支 B**：本地有 `Y1` 不覆盖、无 `Y1` 插入 ack 完整行，完成后置 `outbox='acked'` 并正常计入 Σ。若该任务最终在 daemon 回放失败收到 `failed` ack：本地无 `X1` 临时行可留，直接把该 `outbox` 标 `'failed'` 展示错误，用户放弃时只清 `outbox` 状态为 `'abandoned'`（D23 删临时行语句影响 0 行，安全）并 `pending_confirm=1` 通知 daemon；用户重试时按 D23 新 `seq` 重试——此时若 payload 在本地 `transaction` 无对应临时行，重试新 outbox 行继续沿用“无本地临时行的待同步任务”展示方式直到 ack 落库（逻辑天然兼容，无需特殊分支）。
+
+**情形 C：`manifest.epoch` 变化触发的手机 re-bootstrap（唯一由 daemon `state.db` 人工灾备触发，见 §8.4.3）**：
+1. 手机每轮同步首步 GET `manifest.json` 发现 `manifest.epoch != sync_state.epoch` → 立即**暂停 outbox PUSH**（当前正在推送的已提交本地事务不影响，但后续不再推旧纪元任务）；
+2. 本地单事务把 `outbox` 中所有 `status IN ('pending', 'pushed')` 的行（本地未终态任务）标记为 `status='abandoned'`、`pending_confirm=0`、`last_error='epoch_reset_quarantine'`（**不删其 `payload`/`local_id`**，专供 UI 人工核对列表查询，且绝不作为 `pending` 重推、不通过 `confirm` 上报）；
+3. 按 `manifest.bootstrapKey` GET 新纪元 bootstrap → 本地单事务**清空 10 张镜像表并用新 bootstrap 重建**，更新 `sync_state`：`epoch` = 新信封 `epoch`、`last_changes_key`/`last_batch_seq` = 新信封游标、`bootstrap_done=1`；`max_issued_seq` 取 `max(本地当前 max_issued_seq, 新 bootstrap 对应 device_state 恢复值) + 100`（保证大于所有被隔离旧任务的 seq）；`deferred_replay` 与 `id_map` 一并清空（新快照已是最新服务端状态，旧 deferred 关联已废弃）；
+4. 在 App 同步状态页显示持久提示“账本同步纪元已重置（daemon 重建），以下 N 条此前未确认的任务需人工核对”，列表展示第 2 步隔离保存的 `payload` 摘要（时间/账户/金额/备注），提供每行两个按钮：
+   - “核对网页版已有此账” → 用户确认后把该留存行 `last_error` 改为 `'epoch_reset_resolved'` 从待办列表隐藏（服务端已有，后续 changes 自然同步进镜像，不新建本地交易）；
+   - “服务端没有，重新记为新账” → 用该行 `payload` 走**正常的全新离线新增本地事务**（分配当前最小负数的**新临时 ID**、当前本地 `transaction_time` 或用户确认保留原时间——若保留原时间仍取 `payload.time`，新 `seq = max_issued_seq+1`、新 `clientSessionId`、新 `outbox` 行 `status='pending'`），并把旧隔离行标为 `'epoch_reset_resolved'`；之后完全走正常同步与 re-key。
+5. 未人工逐笔处理完上述待办前，App 顶部保留提醒但不阻塞其他新记账（新记账使用新 `max_issued_seq` 高水位、新纪元 `epoch` outbox 信封，正常同步）。
+
+#### 8.4.3 daemon `state.db` 损坏/丢失的恢复（运维流程，D25/N8）
+
+- **常规保护（降低丢失概率与损失）**：
+  - `state.db` 高水位每轮镜像到桶内固定 `daemon_state.json`（`{epoch, lastIssuedBatchSeq, lastChangesKey, updatedAt}`）；
+  - daemon 每天一次（检测到距上次备份超过 24h 且有变更时）用 SQLite Backup API 把自身 `state.db` 在线备份并 gzip 上传到**同一私有桶** `daemon-backup/state-<YYYY-MM-DD>.db.gz`（含回放账本与 `ack_body`，属账本敏感数据，仅限私有桶权限，桶内 `.git` 无关；保留最近 7 份滚动清理，清理用 DELETE 计入配额，量极小）。
+- **有 `state.db` 备份时的恢复**：从最新 `daemon-backup/` 恢复 `state.db` → 启动 daemon 走 §8.3 正常未决恢复（`pending_batch` 重发同 key 同字节、`in_flight` `posting` 转 `unknown` 人工核查、指纹已随账本一致）。由于备份可能早几小时，`replay_ledger` 可能缺最近几笔——这些 seq 若桶内 `outbox` 尚未删则会被 LIST 到，**先查最近快照兜底还是直接回放？** 稳妥规则：凡从旧备份恢复的 `state.db`，启动时强制把恢复时间点之后可能已回放过的未决 outbox 走 **`in_flight`/`unknown` 预检**——具体做法：启动时对比 `state.db` 最近账本 `replayed_at` 与当前快照，任何桶内残留 `outbox` 在认领前不直接 POST，先插入 `in_flight(state='unknown')` 走快照查证人工确认（只有“全新正常运行的 `state.db`”才直接自动回放新 LIST 到的 outbox）。用一行配置/状态标记 `state.db_restored_from_backup=true`（在 meta 里置位，恢复启动首轮及未确认清理完前生效）实现，宁可人工确认也不冒双账风险。
+- **无 `state.db` 备份（彻底丢失回放账本）的人工重建流程（必须人工按步骤执行，不自动跑）**：
+  1. 停止 daemon 所有实例，确认 `flock` 无人持有；先备份桶内当前 `outbox/`、`acks/`、`in_flight` 相关对象清单到本地文件供核对；
+  2. **隔离桶内全部未回放 `outbox/` 对象**：逐个 GET 后移存到桶内 `quarantine/<date>/...`（或下载本地保存后 DELETE 桶内 `outbox/` 下对象），**确保新 daemon 启动时 `outbox/` 前缀下没有任何未经人工核对的对象**；桶内 `acks/` 与 `confirm/` 残留对象也备份后清空（旧纪元 ack/confirm 不应用到重建后的账本）；
+  3. 新建全新空 `state.db` → 从桶内 `daemon_state.json`（404 按 0）与分页 LIST `changes/` 解析出的最大 `batchSeq` 计算起点：`last_issued_batch_seq = max(两者) + 1000` 写入新 `state.db`（`snapshot_row_hash` 由第 5 步生成 bootstrap 时基于当前快照建立）；
+  4. 读取并改写桶内 `manifest.json`：`epoch = 原 epoch + 1`（单调递增，绝不复用旧纪元）、`updatedAt` 更新（`bootstrapKey` 下一步更新）→ PUT `manifest.json`；
+  5. 在当前生产库拍一份新 Backup 快照 `S_boot`（注意：第 4 步已先把 `manifest.epoch` 更新为 `e+1` 落桶，手机看到新 `epoch` 会进入情形 C 拉 bootstrap，因此本步骤应尽快一气呵成完成 bootstrap 与 `manifest.bootstrapKey` 更新）：
+     - 取第 3 步起点值 `k0`（已含 +1000 余量，远大于桶内一切历史批次 `batchSeq`）；
+     - 在 `state.db` 单事务内：令 `snapshot_row_hash` = `S_boot` 全表行哈希基线（首轮基线直接建立，无需对空库发 diff 批次）、`last_issued_batch_seq = k0`、`last_published_batch_seq = k0`、`last_changes_key = ''`（空字符串），提交；
+     - 用同一份 `S_boot` 序列化 bootstrap 信封：`epoch = e+1`、`batchSeq = k0`、`lastChangesKey = ''`、`tables = S_boot` → PUT 到 `snapshot/bootstrap-<13位ms ts>.json.gz` → 更新 `manifest.json` 的 `bootstrapKey` 为该 key 并 PUT `manifest.json`（`epoch = e+1`）；
+     - 后续正常运行时，下一轮 diff 新批次 `batchSeq = k0 + 1` 严格大于 bootstrap 游标 `k0`，手机从新 bootstrap 读游标 `k0` 与 `lastChangesKey=''` 后只拉 `batchSeq > k0` 的新纪元批次，无缝衔接（`k0` 前的旧纪元批次 `batchSeq` 都 `< k0`，即使被 LIST 到也会被数值筛选与信封 `epoch` 双重排除）；
+  6. 启动新 daemon：恢复正常运行；各手机下一轮 GET `manifest.json` 发现 `epoch` 增大 → 自动执行 §8.4.2 **情形 C** 对齐新 bootstrap，并把手机本地此前未确认的任务转入人工核对列表，由用户逐笔核对网页版后决定“标记已入账”或“重新记为新账”；第 2 步隔离到 `quarantine/` 的桶内残留 outbox 也由运维对照人工核对清单处理（若人工核查发现其中某笔已入账则对应手机点“核对已有”，未入账则手机端用对应任务“重新记为新账”）。
+
+### 8.5 容量与成本（v11 修正 LIST 前缀口径）
+
+七牛官方口径（此前审核查阅；外网流出按保守口径取无免费额度）：
 
 | 计费项 | 免费额度 |
 |---|---|
@@ -592,108 +904,131 @@ daemon PUSH changes: Backup 快照 → 与上一轮快照**逐表按主键 diff*
 | CDN 回源流出 | 10 GB/月 |
 | 外网流出 | 无免费额度，约 0.26 元/GB（保守口径） |
 
-本协议增量同步：每天几十笔变更 → 每天几十次 PUT + 数次 LIST + 少量 GET；数据总量 < 10MB。**月成本量级：几分钱以内，≈0 但不承诺绝对 0**（v1 的"≈0"表述修正）。
+本协议增量同步：数据总量 < 10MB（7000 笔级镜像快照 gzip 后约数百 KB 级），对象全小 JSON。**月成本量级：几分钱以内，≈0 但不承诺绝对 0**。
 
-**LIST 配额与 cron 频率换算（v3 新增，审核 R5）**：LIST 计入 PUT/DELETE 配额（10 万次/月）。
+**LIST / PUT / DELETE 请求次数换算（计费按请求次数，不按单页返回条数）**：
 
-- daemon cron 每 5 分钟 × 2 前缀（outbox + changes）≈ 288 × 2 = 576 次/天 ≈ **1.7 万次/月**（占额度约 17%）
-- 若改为每 1 分钟 ≈ **8.6 万次/月**，逼近上限 → **约束：cron 间隔 ≥ 5 分钟**
-- 手机侧每次同步 3 个前缀 LIST（outbox / acks / changes）；按每天 30 次触发估算 ≈ 2700 次/月
-- v4 补充：`confirm/` 确认对象（手机每次同步 1 次 PUT；daemon 每轮多 1 次 LIST → 3 个前缀 × 288 ≈ **2.6 万次/月**），手机侧 LIST 数不变
-- v7 补充：D15 使 daemon 每轮多 1 次 LIST `acks/`（补发检查）→ daemon 4 个前缀 × 288 ≈ **3.5 万次/月**
-- 合计约 **4 万次/月**（v7 含 `acks/` 检查；v8 的 `device_state/<deviceId>.json` 为固定 key PUT 仅在有回放时写、GET 仅在重建时，**零新增 LIST**），仍在 10 万次/月免费额度内；超出部分按 0.01 元/万次计
+- 计费前提：daemon cron 每 **5 分钟**一轮 = **288 轮/天 ≈ 8,640 轮/月**（按 30 天）；约束 **cron 间隔不得 < 5 分钟**。
+- daemon 每轮固定 LIST：`outbox/`、`confirm/`、`acks/`（D15 补发检查）= **3 个前缀**（daemon **不需要** LIST `changes/`——自己 PUT 的 `last_changes_key` 就在 `state.db`）：`288 × 3 = 864 次/天 ≈ 2.6 万次/月`；未触发分页时就是 2.6 万（`confirm/` 消费即删、`acks/` 正常及时清理，平时每桶内只有个位数/几十个小对象，稳定在单页内，不产生分页额外 LIST）。
+  - 若改 1 分钟 cron：3 前缀 × 1440 次/天 ≈ **13 万次/月 LIST，直接超 10 万额度**（故 ≥5 分钟是硬约束，不是软建议）。
+- daemon 条件性 PUT/DELETE：有回放/变更/确认时才产生（PUT `acks`/`changes`/`device_state`/`daemon_state.json`、DELETE `outbox`/`acks`/`confirm`、每日备份 `state.db` 1 次 PUT）；按单人每天几十笔离线新增 + 若干网页编辑估算，条件性 PUT/DELETE 合计 **< 1.5 万次/月**。
+- 手机侧每次同步：LIST `acks/<dev>/` + LIST `changes/` = 2 个 LIST（推送 outbox 只 PUT `pending` 不 LIST；GET `manifest.json` 是 GET 不是 LIST，可用 `If-None-Match` 304 省流量，GET 月免费 100 万次完全无压力）。按每天 30 次同步估算：`2 × 30 × 30 ≈ 1,800 次 LIST/月`（按 3 前缀宽估也才 ~2,700 次/月）；手机 PUT `outbox`/`confirm` 按每天几十到一百次估算 ≈ 几千次/月。
+- **合计保守估算约 4 万次/月（PUT/DELETE/LIST）**，在 10 万次/月免费额度内；超出部分单价按七牛最新价格页核对（几分钱级）。外网流出按每次拉取增量几 KB–几十 KB 估，月流量几十 MB 级（约几分钱）。
 
-### 8.6 P2 协议蓝图（保留 v1 设计）
+### 8.6 P2 协议蓝图（保留 v1 设计方向）
 
-离线编辑/删除需要：item-per-record（`items/<type>/<id>.json`）+ 墓碑 + LWW 三元组 `(updatedUnixTime, hlc, deviceId)` + 转账打包单元 + conflict_copy。**变更发现仍用快照逐表 diff（v6）**——`UpdatedUnixTime` 扫描抓不到软删墓碑（B1），LIST 的 LastModified 也不可靠；LWW 只用于冲突裁决，不再承担"发现变更"的职责。届时从日志协议平滑迁移：changes 日志即天然的迁移数据源。
+离线编辑/删除需要：item-per-record（`items/<type>/<id>.json`）+ 墓碑 + LWW 三元组 `(updatedUnixTime, hlc, deviceId)` + 转账打包单元 + conflict_copy。**变更发现仍用 Backup 快照逐表 diff（D8/D21）**——`UpdatedUnixTime` 扫描抓不到软删墓碑；LWW 只用于冲突裁决，不承担“发现变更”职责。届时从日志协议平滑迁移：changes 日志/快照 diff 体系即天然的迁移数据源。
 
 ---
 
 ## 9. Mac 端 sync-daemon
 
-### 9.1 形态
+### 9.1 形态与 `state.db` 表结构（v11 明确状态归属）
 
-- Go 小工具，`sync-daemon/`；P1 手动/cron 每 5 分钟，P2 launchd 常驻
-- **单实例互斥（v8，F1 / D17）**：入口先对本地锁文件（如 `state.db.lock`）做非阻塞 `flock`；拿不到锁直接退出本轮（不等待堆积）；所有回放/changes 推送/`state.db` 写操作都在持锁期间执行，退出释放锁。
-- 自有 `state.db`（SQLite）：**回放账本**（D9，含 `ack_body` + `confirmed` + 该 seq 产生的行 ID 集合）、**`in_flight` 意图记录**（v8：表主键 **`(device_id, seq)`**，靠原子 `INSERT` 认领、插入冲突即跳过；字段含 `req_time_sec`、`submitted_at`）、**上一轮快照的行指纹**（v6，用于逐表 diff；更新顺序见 §8.3/§9.2）、**`batchSeq` 自增计数**（先落库再 PUT）、推送 watermark（仅作展示）、设备注册表
-- 配置 `config.yaml`（七牛凭据、API 地址、API Token、db 路径）→ 本地忽略
+- Go 小工具，`sync-daemon/`；P1 手动运行或 cron 每 5 分钟触发，P2 launchd 常驻（P1 也提供可选 `--loop` 常驻模式，循环内仍按 ≥5 分钟间隔）。
+- **单实例互斥（D17）**：入口先对本地锁文件（如 `state.db.lock`）做非阻塞 `flock`（macOS 本地文件系统）；拿不到锁**立即退出本轮（exit 0）**，不等待、不堆积；所有回放、`pending_batch`/指纹更新、`confirm` 处理、`state.db` 写操作与本地 HTTP 管理操作都在持锁保护下（P1 状态查询只读，人工核查指令处理也获取同一把锁或串行入 daemon 主循环处理，避免与在跑轮次并发写 `state.db`）。**注意 `flock` 仅约束同一台 Mac 本机进程**，因此同步桶与 `state.db` 限定只在一台 Mac 上跑 daemon（禁止在两台 Mac 同时跑同一个同步桶的 daemon）。
+- 自有 `state.db`（SQLite，**启用 WAL + busy_timeout=5000 仅作用于 daemon 自有库**，不碰生产库）包含以下表（结构自解释，迁移用 `PRAGMA user_version`）：
+  1. **`replay_ledger`（回放账本，只存确定结论）**：
+     `device_id TEXT`、`seq INTEGER`、`status TEXT`（`'success' | 'failed'`）、`local_id TEXT`、`related_local_id TEXT`、`payload_hash TEXT`、`server_id TEXT`、`related_server_id TEXT`、`ack_body TEXT`（完整 ack JSON 字节，重发原样 PUT）、`row_ids_json TEXT`（`{"transaction":[...],"transaction_tag_index":[...],"transaction_notes":[...]}` 各表 `recordId` 字符串集合，`failed` 时为空数组）、`confirmed INTEGER DEFAULT 0`、`replayed_at INTEGER`，**主键 `(device_id, seq)`**。
+  2. **`in_flight`（只存尚无确定结论的请求，与 `replay_ledger` 互斥）**：
+     `device_id TEXT`、`seq INTEGER`、`state TEXT`（`'posting' | 'unknown'`）、`client_session_id TEXT`、`local_id TEXT`、`related_local_id TEXT`、`payload_hash TEXT`、`payload_json TEXT`（完整请求体 JSON 副本，重放/核查不依赖桶内 outbox）、`known_server_id TEXT`（收到 HTTP 200 主腿 ID 后立即落盘的主腿 serverId 十进制字符串，可空）、`req_time_sec INTEGER`、`submitted_at INTEGER`、`candidate_json TEXT`（快照只读查证候选缓存）、`last_error TEXT`、`updated_at INTEGER`，**主键 `(device_id, seq)`**。
+     **两表互斥不变式**：同一 `(device_id, seq)` 绝不允许同时存在于两表——由“写 `replay_ledger` + 删 `in_flight` 在同一个 `state.db` 事务提交”保证；daemon 每轮入口再做一次防御性清理（若异常残留两边都有，以 `replay_ledger` 为准删 `in_flight`）。
+  3. **`snapshot_row_hash`（已发布快照行哈希指纹）**：`table_name TEXT`、`record_id TEXT`（主键字符串）、`row_hash TEXT`，**主键 `(table_name, record_id)`**；**含义严格等于“最后一个已提交发布状态 `S_last_published` 的行哈希集合”**，只由 `pending_batch` 成功 PUT 后的提交事务推进（见 D21）。
+  4. **`pending_batch`（changes 事务性发件箱，最多一行）**：`id INTEGER PRIMARY KEY CHECK (id = 1)`、`batch_seq INTEGER NOT NULL`、`object_key TEXT NOT NULL`、`envelope_bytes BLOB/TEXT NOT NULL`（完整序列化批次 JSON 字节）、`hash_delta_json TEXT NOT NULL`（`[{table, recordId, hash 或 null(删除)}, ...]`）、`created_at INTEGER`。非空时必须先重发它直到成功并提交，才能产生下一批。
+  5. **`daemon_meta`（KV 元数据）**：`key TEXT PRIMARY KEY, value TEXT`，存 `last_issued_batch_seq`、`last_published_batch_seq`、`last_changes_key`、`epoch`、`state_db_restored_from_backup`（灾备恢复标记）、`last_backup_at` 等。
+- 配置 `config.yaml`（七牛凭据、桶名、endpoint、region、API 地址 `http://127.0.0.1:8081` 或容器映射 localhost 端口、API Token、生产 `db` 路径、本地状态页监听地址）→ 放仓库外或本地 `.git/info/exclude` 忽略；API Token 优先存 macOS Keychain，配置文件引用 keychain 条目名。
+- **本地核查/状态入口（P1 简版）**：daemon 提供 `--status` CLI 打印 `in_flight`(`unknown`) 与候选摘要，及可选 `--serve-status` 监听 `127.0.0.1` 本地端口的状态页（显示未决 `unknown` 列表、候选明细与“绑定已入账 serverId / 确认未入账”操作按钮）；所有人工指令**写入本地命令队列由持 `flock` 的 daemon 主循环串行执行**（CLI 通过 Unix domain socket 或本地文件锁内命令文件传递给持锁主循环，避免独立 CLI 进程绕过 `flock` 直接改 `state.db` 或并发 POST）。
 
-### 9.2 读写策略（v7 修正）
+### 9.2 读写策略（v11）
 
 | 方向 | 方式 |
 |---|---|
-| 读生产库 | **SQLite Online Backup API**（mattn/go-sqlite3 原生支持）快照到临时文件再读；**v6：与上一轮快照逐表按主键 diff 生成 changes**（D8）。生产库是 rollback journal 且无 busy_timeout（A3），外部直读会撞锁/hot journal 读失败/长读阻塞写；Backup 只短暂持共享锁，快照任意读 |
-| 写生产库 | REST API（Bearer API Token，localhost:8081），保留全部业务规则 |
+| 读生产库 | **SQLite Online Backup API**（mattn/go-sqlite3 原生支持）快照到临时文件再读（每次读完关闭并清理临时文件）→ ① 与 `snapshot_row_hash` 做**逐表按主键行哈希 diff** 生成 changes；② D14 整批回放后统一快照读回完整行；③ `unknown` 只读核查候选。生产库是 rollback journal 且无 busy_timeout（A3），外部直读长查询会撞锁/遇 hot journal；Backup 短暂持共享锁得到一致性快照 |
+| 写生产库 | **仅 REST API**：`POST /api/v1/transactions/add.json`（`cmd/webserver.go:404`），Header 必须带 `Authorization: Bearer <API Token>`、`Content-Type: application/json`、`X-Timezone-Offset: <payload.utcOffset>`（分钟；也可同时带 `X-Timezone-Name`），Body 为 outbox `payload`（含持久化的 `clientSessionId`） |
 
-备选（spike 后若 Backup 有意外）：① 一次性 `PRAGMA journal_mode=WAL`（持久化、需先备份、改变生产行为）；② 读也走 API 分页（7000 笔可行但笨重，需处理 trim 参数与 timeSequenceId 分页）；③ 严格 `mode=ro` + busy_timeout + 短查询 + 重试。**默认 Backup，不碰生产库。**
+备选（spike 后若 Backup 有意外）：① `VACUUM INTO`（R7 备选）；② 严格 `mode=ro` + busy_timeout + 短查询（仅快照备选，不直写）；不采用改生产库为 WAL 的默认方案，**默认 Backup，不碰生产库写模式**。
 
-v3 补充（审核 R7）：
+**Backup / 指纹与并发细节**：
+- **cgo 依赖**：mattn/go-sqlite3 需 cgo 编译环境；备选 `VACUUM INTO 'file'`（单语句、只读源）可用纯 Go 驱动执行，spike 对比；
+- **并发后果**：后端无 busy_timeout，Backup 持共享锁窗口内后端并发写会收到 SQLITE_BUSY 报错；窗口毫秒级但非零，因此避免高频轮询（cron ≥ 5 分钟），失败本轮跳过下轮重试；
+- **hot journal**：源库存在异常 `-journal` 残留导致快照失败 → 本轮跳过记日志下轮重试，不自行删生产库 journal 文件；
+- **快照 `user` 表列白名单（N9）**：daemon 导出 `user`（bootstrap 与 changes diff）时只取白名单列（`uid`、`username`、`nickname`、`default_account_id`、`use_last_reconciled_time`、`transaction_edit_scope`、`language`、`default_currency`、`first_day_of_week`、`fiscal_year_start`、`calendar_display_type`、`date_display_type`、`long_date_format`、`short_date_format`、`long_time_format`、`short_time_format`、`decimal_separator`、`fiscal_year_format`、`currency_display_type`、`numeral_system`、`digit_grouping_symbol`、`digit_grouping`、`coordinate_display_type`、`expense_amount_color`、`income_amount_color` 等前端偏好所需列），**剔除 `password`、`salt`、`last_login_unix_time`**；`snapshot_row_hash` 也只对这些白名单列计算哈希。其余 9 表按现有列全量（§12 未知新列探测提示评估）。
+- **硬删墓碑信封**：`snapshot_row_hash` 中有而本轮快照中消失的 PK（未来若上游出现硬删）→ 行信封 `op:'delete'`，`hash_delta` 对应 `hash=null`（提交时从 `snapshot_row_hash` 删除该行哈希），手机按主键物理 DELETE。
 
-- **cgo 依赖**：mattn/go-sqlite3 需 cgo 编译环境；备选 `VACUUM INTO 'file'`（单语句、只读源、同样持读锁），可用纯 Go 驱动执行以避免 cgo —— spike 时两者对比
-- **并发后果**：后端无 busy_timeout，快照持共享锁的窗口内后端并发提交会**直接返回 SQLITE_BUSY 报错**（不是等待重试）；窗口毫秒级但非零
-- **hot journal**：源库存在 `-journal` 残留时只读快照会失败 → 需重试策略（下一轮再试）
+### 9.2.1 回放崩溃恢复与 `unknown` 人工核查（v11 重写，G6 零自动重放保证）
 
-v6 补充（审核 B1）：
+服务端 `clientSessionId` 去重不可作跨进程/跨重启幂等依据（`api/transactions.go:1388` 查缓存 → `:1420` 建账提交 → `:1429` 写缓存，中间窗口非原子；go-cache 在容器重启即清空，开关可关闭，条目 300s 过期）。因此 **daemon 任何恢复路径都不依赖内存去重自动重 POST**。
 
-- **为什么不用时间戳扫描**：后端所有软删/子表删除只更新 `deleted`、`deleted_unix_time`，**不更新 `updated_unix_time`**（全仓 0 例外，见 §1.1 与附录 A）；`transaction_tag_index` 仅改时间时（`transactions.go:1218`）也不更新。`UpdatedUnixTime > watermark` 会漏掉全部墓碑，秒级严格 `>` 还会漏同秒写入
-- **diff 方式**：每轮快照按各表主键与上一轮快照比对**行内容哈希**（含 `deleted` 列）；新增或任意列变化 → 变更行信封；行消失（未来若出现硬删）→ 硬删墓碑信封；7000 行量级为毫秒级
-- **watermark 降级**：只作内部状态展示，不再承担正确性职责
-- **指纹与 `batchSeq` 持久化顺序（v8 修正）**：见 §8.3 同名要点——**先持久化新分配的 `batchSeq` → 再 PUT changes 成功 → 最后更新 state.db 快照指纹 / `lastChangesKey`**；打标不另存状态（由账本 `confirmed=false` 推导，D19）；反序（先更新指纹再 PUT）会在崩溃窗口里永久漏掉整批变更
-- **硬删墓碑信封（v7，审核 §4.3）**：行消失时行信封带 `op:"delete"`（P1 服务端全是软删，用不到；写明以免实现者把空 `data` upsert 成空行）
-- **回放互斥（v8，F1）**：daemon 全程持 `flock` 单实例锁；每条 seq 回放前先原子 `INSERT` `in_flight`（PK `(device_id, seq)`）；进程内维护“正在执行的 HTTP POST”集合，同一 seq 上一个 POST 尚未收到响应或超时终结前**不再并发发第二个 POST**（超时重试先等旧请求收尾，必要时转入超时快照查证路径），避免服务端非原子去重被并发击穿
+1. **回放前认领与首次执行（已持 `flock`）**：
+   - 候选 outbox 先过 `replay_ledger` 与 `in_flight` 检查（§8.3 步骤 3）→ 未命中者原子 `INSERT` `in_flight(state='posting', known_server_id=NULL, ...)`（PK `(device_id, seq)`，含完整 `payload_json`、`req_time_sec`、`submitted_at`、`client_session_id`）；插入成功才发 POST。
+   - 进程内维护“当前正在执行的 HTTP POST `(device_id, seq)`”集合，同一 seq 上一 POST 未收到终结响应前**绝不发第二个 POST**（HTTP 客户端设明确超时，如 60s；超时视为未拿到确定响应 → 该笔转 `unknown`，**绝不立即重试**）。
+   - POST 结果按 **D20 三分法**处理：拿到 HTTP 200 → 立即持久化 `in_flight.known_server_id`（见 §7.3 第 3 点），随后统一 D14 快照读回写 `success` 账本删 `in_flight`；`failed`（仅 4xx JSON `errorCode`）→ 写 `failed` 账本删 `in_flight` 发失败 ack；`unknown` → `in_flight.state` 改 `'unknown'` 并中止本轮后续新 POST。
+2. **启动/每轮恢复处理（在 §8.3 步骤 3 新 outbox 回放之前执行）**：
+   - **自检互斥**：若某 `(device_id, seq)` 已在 `replay_ledger`，删除其 `in_flight` 残留，绝不进入核查或 POST（正常两表迁移同事务提交不会出现，此处为双保险）。
+   - **遗留 `in_flight`（`state='posting'`）按 `known_server_id` 有无分流**（此刻已持有 `flock`，证明无其他 daemon 进程存活）：
+     - `known_server_id` **非空**（上一进程在收到 HTTP 200 后已把主腿 ID 落盘，只是没来得及写账本）：**该笔已被服务端成功创建（或去重返回已存在 ID），归属确定**。直接对该 `known_server_id` 做 Backup 快照 D14 读回（确认快照中存在该主腿行；若服务端后续又把它软删了，读出的行带 `deleted` 原值照样如实回传），在 `state.db` 单事务写 `replay_ledger(status='success', ...)` + 删 `in_flight` → 发 ack 给手机 re-key，**无需人工确认、不重 POST**。
+     - `known_server_id` **为空**（没收到 HTTP 200 响应或进程在写 ID 前被杀）：结果不确定 → 把 `state` 改为 `'unknown'`，进入下面的只读快照查证与人工确认，**绝不自动重 POST**。
+   - **`unknown` 只读快照查证（每轮最多一次 Backup 快照服务全部 `known_server_id` 为空的 `unknown` 行）**：在快照原始表（不用列表 API，因其隐藏/翻转第二腿且无第二腿 ID）中筛候选：
+     - **`transaction_time` 时间窗**：`[ (req_time_sec - 5)*1000, (req_time_sec + 5)*1000 + 999 ]`（覆盖同秒顺延与 `+999` 占满跳到下一秒 `+1000` 的情况）；时间窗基准是 **`req_time_sec`（请求 `payload.time`）**，不是 `submitted_at`（离线 3 天前的账 `transaction_time` 在 3 天前，M1/V4 教训）；
+     - **辅助筛选与展示特征**（帮助用户辨认，不作自动绑定依据）：`uid` 本人、`deleted = 0`、`account_id` = 源账户、`type` 对应 DB 类型、`amount` 精确相等、（转账时 `related_account_amount` 与目标账户核对）、`category_id`、`comment` 相等；从 `transaction_notes` 按候选主腿 `transaction_id` 读出 `content`（`notes`）与请求 `notes` 一并展示；**`created_unix_time`**（服务端建账墙钟时刻，`transactions.go:577,607`）应落在 **`[submitted_at - 60, 当前时间]`** 区间（`submitted_at` 是请求发出时刻，服务端建账时刻在其附近，与请求代表的业务发生时间 `req_time_sec` 是两个维度，两者分别正确使用）；
+     - 候选集先剔除**已被 `replay_ledger` 绑定的主腿 `server_id`**；
+     - 将候选列表（每条候选主腿 `server_id`、第二腿 id、两腿 `transaction_time`、账户、金额、分类、`comment`、`notes`、`created_unix_time`）持久化到 `in_flight.candidate_json` 并更新 `updated_at`（快照查询失败则保留上一轮候选不清空）。**全程只读快照，不发任何 POST，也不自动把唯一候选写入账本。**
+   - **未决期间手机侧表现与 `hold` 挂起防双账（D19 配套规则）**：
+     - 手机本地该 `seq` 的 `outbox` 保持 `'pushed'`（UI 显示“同步核查中，请勿重复记账”，禁重试/放弃）；
+     - 对 `state='unknown'` 且 `known_server_id` 为空的记录，其快照查证出的**每个候选主腿对应的行集合**（主腿行、按主腿 `related_id` 关联的第二腿行（若有）、`transaction_tag_index WHERE transaction_id = 候选主腿id`、`transaction_notes WHERE transaction_id = 候选主腿id`）在生成 changes 批次时打 **`origin:"hold"` + `replayRef:"hold:<deviceId>:<seq>"`**（D19）；`known_server_id` 非空的行打真 `origin:"replay"`（优先于 `hold`）；
+     - 手机 `isPendingRef("hold:<deviceId>:<seq>")` 在本地 `outbox` 为 `pending`/`pushed` 时返回 true → **这些候选行被手机按条件①跳过写入 deferred，不会与本地临时 `X1` 并存导致双账**；
+     - 核查结论出来后自动释放：用户走指令 A 绑定（或选定了其中某候选）→ daemon 写 `success` 账本发 success ack → 手机 re-key 后 `outbox.status='acked'` → `isPendingRef` 对真 `replayRef` 和 `hold:` ref 都变 false → 补应用把 deferred 中最新 `batch_seq` 版本落库并删除 deferred；若用户走指令 B2 退回失败 → 手机收到 `confirmed_not_created` 失败 ack 将 `outbox` 置 `'failed'` → `hold:` 的 `isPendingRef` 变 false → 补应用把那些**实际存在于服务端的独立候选交易**正常落库（它们本就该出现在手机镜像里），本地失败的 `X1` 保留为 `failed` 草稿由用户后续 D23 处理（本地 Σ 含未成功草稿，与 D5/§7.4 在途差说明一致）。若用户点“确认未入账并立即重放”（指令 B1）→ 重放成功发 success ack 后同样释放；重放仍 `unknown` 则保持挂起继续保护。
 
-### 9.2.1 回放崩溃恢复（v3 新增，审核 R2）
-
-账本在 POST **之后**写，因此存在"POST 成功、账本未写"的崩溃窗口。流程：
-
-1. 回放**前**（已持 `flock` 单实例锁）原子 `INSERT` `in_flight`（主键 `(device_id, seq)`，字段含 `client_session_id, payload 摘要, req_time_sec, submitted_at`；**插入冲突则跳过该 seq，绝不重复回放**）——`req_time_sec` 为请求 `time`（Unix 秒），**超时查证的时间窗以它为基准，不是 `submitted_at`**（服务端按 `req.Time × 1000` 落库，`pkg/api/transactions.go:3517`）
-2. POST 成功 → 快照读回（D14）→ 写账本 `(device_id, seq) → server_id(s) / related_server_id / 两腿 transaction_time / serverTagIndexes` → 删 `in_flight` → PUT ack
-3. 启动 / 每轮先处理遗留 `in_flight`：
-   - 距 `submitted_at` < 去重间隔（默认 300 秒，`conf/ezbookkeeping.ini:497`）：带同一 `clientSessionId` 重试 → 服务端命中去重并返回**已存在**交易（`pkg/api/transactions.go:1390-1415`），ID 一致，闭环成立
-   - 已超时：**不盲目重放** → 先用 Backup 快照 / API 按 **(账户, 请求秒级时间窗, 金额, 备注)** 查是否已落库（v4/v6）：时间窗 = `req_time_sec × 1000 ~ req_time_sec × 1000 + 999`（服务端同秒冲突会顺延 `transaction_time`，精确匹配必然漏配 → 误判"未落库" → 重放重复）；列表 API 有 `max_time`/`min_time` 可直接做范围查询（`pkg/models/transaction.go:240-241`）；转账两腿分别匹配；命中则补账本 + 补 ack，未命中才重放
-   - **多候选处理（v6）**：候选集先剔除账本中已绑定给其他 seq 的 serverId；仅当"待恢复条目数与未认领候选数一一对应且特征唯一可配对"时自动补账本；出现多对多无法唯一配对（同秒同账户同金额同备注）→ 整组标 failed 交人工确认
-4. 服务端**不持久化** clientSessionId（仅内存 go-cache，`in_memory_duplicate_checker.go:23,42`），因此超时后只能按业务字段比对
+3. **人工确认处理（由持 `flock` 的 daemon 串行执行用户指令）**：
+   - **指令 A：绑定已入账（用户选定候选主腿 `serverId`）**：
+     - 校验该 `serverId` 未被其他 `replay_ledger` 行的 `server_id` 占用（若是转账且已绑主腿 id 冲突则拒绝）；
+     - 用当前 Backup 快照按该主腿 `serverId` 执行 D14 同一读取函数，读出两腿 `transaction` 完整行、`tag_index` 完整行、`notes` 完整行并构造 `ack_body`（`localId`/`relatedLocalId` 取自 `in_flight` 持久化字段，`serverId` 用选定的主腿 id）→ 在 `state.db` **单事务**写入 `replay_ledger(status='success', ..., confirmed=false)` + 删除该 `in_flight` → 提交后 PUT `acks` 对象（走统一发 ack 与 D15 补发）；手机收到 ack 后正常 re-key + 补应用落库。
+   - **指令 B1：确认未入账 → 立即重放一次**：
+     - daemon 先即时拍一份新 Backup 快照，复查该请求窗口内是否刚出现了新的匹配候选（覆盖“用户看页面期间旧 goroutine 刚好完成落库”竞态）→ 若发现新候选则中止重放并提示用户改用指令 A 绑定；
+     - 复查仍无候选 → 用 `in_flight` 持久化的 `payload_json` 重发一次 POST（同 `clientSessionId`）→ 按 D20 三分处理：成功 → 走 D14 写 `success` 账本删 `in_flight`；4xx → 写 `failed` 账本删 `in_flight` 发失败 ack；再次 `unknown` → 保持 `in_flight.state='unknown'` 更新 `last_error`，**本轮到此为止绝不循环重试**，回到人工核查列表。
+   - **指令 B2：确认未入账 → 退回手机人工修改**：
+     - 构造失败 `ack_body`（`status='failed'`，`error.code='confirmed_not_created'`，message 提示“核查未在服务端找到该笔，请确认后修改重试或放弃”）→ 在 `state.db` 单事务写 `replay_ledger(status='failed', ..., confirmed=false)` + 删除该 `in_flight` → PUT 失败 ack → 手机收到后将该 `outbox` 从 `pushed` 转为 `failed`（`pending_confirm=1`），由用户在 App 走 D23 重试（新 `seq`）或放弃。
+4. **若 `state.db` 从旧备份恢复（`state_db_restored_from_backup=true`）的额外保险**：
+   - 因账本备份时点之后已回放并删除 outbox 的记录不在备份账本里，桶内若残留对应 outbox（如恢复后重推）直接回放可能重复：恢复模式下 daemon 对**桶内 LIST 到的所有未命中账本 outbox** 不直接 POST，而是先原子插入 `in_flight(state='unknown', ...)`（记录 `payload`）走上面的只读快照查证交人工确认；已不在桶内的未决任务只能依赖手机本地 `outbox` 未确认状态，由用户在手机同步页提示或人工对账（若手机也有本地备份走 §8.4.2 情形 A 恢复对账）。待桶内残留核对清理完且人工确认账本追平后，清除该恢复标记。
 
 ### 9.3 边界
 
-- API 不可用（容器没起）：本轮跳过写入，下轮重试；读/推 changes 不受影响
-- 网页版删除（软删）→ **快照逐表 diff 捕获**（`deleted` 列变化；v6：时间戳扫描抓不到，见 §9.2 v6 补充）→ changes → 手机软删
-- 上游改表结构 → 列存在性探测失败 → **停同步告警**（§12）
-- Mac 长期关机：手机独立运转；开机一次性追平
+- API 不可用（容器没起/连不上 localhost:8081）：凡已执行 `POST` 调用后发生的任何网络/连接/超时异常**一律归 `unknown`**（不做“连接拒绝一定没发出去”的复杂区分，统一走只读快照核查最稳妥，代价只是极端冷启动连不上时多一次人工确认）；未执行 POST 之前的预检失败不动 `in_flight` 不产生认领。读快照 diff 与推 `pending_batch` changes **不依赖 REST API，照常执行**（容器停时生产库无新写，通常 diff 为空；但之前 `unknown` 已落库的行仍可在快照 diff 中作为 `hold` 行正常跟踪）。
+- 网页版软删/编辑 → **快照逐表行哈希 diff 捕获**（`deleted` 或内容哈希变化）→ `pending_batch` changes → 手机软删/更新。
+- 上游改表结构 → 关键列/白名单列缺失探测失败 → **停同步并告警**（§12）；出现未知新增列 → 告警提示评估是否纳入镜像/白名单。
+- Mac 长期关机：手机独立运转（本地库 + 七牛 outbox 日志）；开机后按 §8.3 顺序自动追平，遇到 `unknown` 只暂停回放新 POST 并提示人工核查，不影响已确定成功项发 ack 与 changes 推送。
 
 ---
 
-## 10. 冲突与失败处理
+## 10. 冲突与失败处理（v11 全量对齐）
 
 | 场景 | 规则 |
 |---|---|
-| 两端新增不同交易 | 无冲突（ID 不同），余额重算自然一致 |
-| P1 手机改旧记录 | 不允许（离线只新增）；在线编辑走服务端，changes 覆盖回手机 |
-| 回放撞唯一索引（v8 精确口径） | 服务端通常顺延为 `sameSecondLatest+1`；仅当冲突重试时 `sameSecondLatest=+998` 报 `ErrTooMuchTransactionInOneSecond`，或顺延到下一秒 `+1000` 后二次插入再撞行时报通用 DB 错误 → ack 带错误 → outbox failed → 人工处理（F4） |
-| 回放参数校验失败 | ack 带错误 → outbox failed → App 提示人工处理（改时间重试/放弃），不静默丢 |
-| 离线交易引用的分类/账户被另一端删除 | 本地保留墓碑副本供显示（标"已删除"）；回放被拒 → failed 人工处理 |
-| daemon 并发运行 / 重叠触发（v8） | 入口 `flock` 非阻塞单实例锁，未拿到锁直接退出；`in_flight` PK `(device_id, seq)` 原子 INSERT 认领 + 进程内同 seq 不并发 POST（F1/D17） |
-| outbox / acks LIST 字典序与数值序不一致（v8） | key 12 位零填充 + LIST 后显式按数值 `seq` 升序排序处理（F3） |
-| 灾难重建后 outbox seq 复用撞旧账本（v8） | `max_issued_seq` 持久化并与插 outbox 同事务分配；重建从 `device_state.maxReplayedSeq` + 本地保留值 + 保留 outbox 最大值取 max 加安全余量（F2/D18） |
-| daemon 重复收到同一 outbox | 回放账本命中 → 跳过回放；按账本补发/确保 ack 对象存在 |
-| ack 丢失（v6 修正） | 账本存 `ack_body` + `confirmed`；每轮用 LIST acks 判断对象是否仍在，缺失且未 confirm → 从账本重发（D15/M2）；不再依赖 outbox 重传 |
-| changes 先于 acks 到达（v8 修正） | 先应用 acks；`origin=="replay"` 且 `isReplayPending(replayRef)`（`outbox.status != 'acked'`）的行（**任何表**，含第二腿/`tag_index`/`notes`）跳过并写 `deferred_replay`；随后全部未跳行与剩余 deferred 行合并取最大 `batch_seq` 在单事务落库（V1/W2/B3/F7） |
-| 回放记录的后续在线编辑（v4） | 不带 replay 标记 → 按 `(table, recordId)` upsert 覆盖，正常同步到手机（V1 反例场景） |
-| 被跳过的 replay 记录缺服务端字段（v7 修正） | **re-key 不删 deferred 行**；补应用遍历全部剩余行，按 `batch_seq` 取最新、GET → upsert → 同事务删行（V7-1/B4） |
-| 已跳过的记录在 ack 前收到无标记编辑（v8） | `(table_name, record_id)` 命中 `deferred_replay` 且 `isReplayPending(deferred.replay_ref)` → 同样跳过并把 deferred 行更新为最新 `batch_key`/`batch_seq`；不产生 X/Y 并存（W2/F7） |
-| 第二腿与子表行提前落库（v6） | 同一 `replayRef` 覆盖主腿、第二腿、全部 `tag_index`/`notes` 行 → 一并延迟；re-key 时库里不存在目标 server PK，不撞 PK（B3） |
-| 补应用把新编辑覆盖回旧版（v8） | deferred 与本轮未跳行按 `(table_name, record_id)` 合并去重取最大 `batch_seq` 后统一 upsert；旧批次数据不得后落库（B4） |
-| ack 缺第二腿 ID / tag index 行（v6） | daemon 整批 POST 后统一快照读回再发 ack（D14）；ack 带 `relatedServerId` + `serverTagIndexes[]`（B2） |
-| 网页软删未同步到手机（v6） | changes 改为快照逐表 diff（含 `deleted` 变化），不再依赖 `updated_unix_time`（B1） |
-| bootstrap 漏增量（v6） | 快照信封内嵌 `lastChangesKey`，手机游标只从快照读取（D16/M3） |
-| re-key 提前删 deferred → 服务端字段永久缺失（v7） | re-key 只写 `id_map` + `outbox acked`；deferred 清理统一由补应用事务完成（V7-1） |
-| 指纹先落库后 PUT → 永久漏批（v8） | `batchSeq` 先落库（允许跳号）→ 先 PUT changes 成功 → 再更新 state.db 指纹；重发靠账本 `confirmed=false` 保持 replay 打标（V7-2/F6/D19） |
-| `batch_key` 字典序 ≠ 生成顺序（v7） | 批次信封带 `batchSeq`、key 定长零填充；顺序与"最新"按数值比较（V7-3） |
-| daemon 在 POST 后崩溃（v3） | 走 §9.2.1 `in_flight` 恢复：窗口内带同 clientSessionId 重试（同 seq 无并发在途 POST），超时先按 `req_time_sec` 窗口查服务端再决定（R2/F1） |
-| 服务端同秒槽位达边界（v8，F4） | 重试时 `sameSecondLatest=+998` 或下一秒重试再撞 → 服务端报错 → ack 带错误 → outbox failed → 人工改时间重试（与本地序号无关） |
-| 服务端顺延了 transaction_time（v3） | 以 ack 回传的服务端最终时间为准更新本地记录与标签索引（R9） |
-| 本地重算余额 ≠ 服务端 balance（v8，F5） | 手机**恒显示本地重算 Σ**；仅记录/展示告警提示人工核对，不回切显示值、不改写流水（§7.4/D5） |
-| P2 两端改同一笔 | LWW 三元组，败方进 conflict_copy；删除优先；转账整单元 LWW |
+| 两端新增不同交易 | 无冲突（ID 不同），手机本地 Σ 与服务端流水各自累加、同步后一致 |
+| P1 手机改/删旧记录（在线或离线） | **一律不允许**：本地 repo 返回 VO `editable:false`（列表原生隐藏按钮）+ `services.ts` 适配器拒绝 `modifyTransaction`/`deleteTransaction`/批量改删并提示去网页版；不直连后端写 |
+| 回放撞 `UNIQUE(uid, transaction_time)`（`:129,134`） | 服务端按 `sameSecondLatest+1` 重试一次（`transactions.go:2787-2829`）：`sameSecondLatest == +998` 报 400 `ErrTooMuchTransactionInOneSecond` → 确定性 `failed`；`+999` 已占跳到下一秒 `+0` 时若主腿二次插入撞行、或第二腿 `:2838` 插入撞行（无重试）→ 报 **500** → 进 **`unknown`** 核查（不盲目自动重放，F4/N10 精确口径） |
+| 离线记账时间早于账户既有 `MODIFY_BALANCE` | 服务端 `:2755-2769` 拒绝（400）。daemon 回放前快照预检给出明确原因码 `before_balance_modification`，命中预检或收到该 400 均标确定性 `failed`；App 提示用户确认改时间到最晚调整时间之后（一键建议值）后走 D23 新 `seq` 重试，或选放弃；**禁止 daemon 静默改时间** |
+| 回放参数/分类/账户/标签无效、`TransactionEditScope` 限制 | HTTP 4xx JSON `errorCode` → `replay_ledger(status='failed')` → 手机本地 `outbox` 标 `failed` → App 展示原因，用户改参数/时间走 D23 重试或放弃 |
+| daemon API Token 失效（401/403） | HTTP 4xx → 确定性未落库（中间件拒绝），账本记 `failed` 并发失败 ack（message 标注 `auth_error`）→ App 提示检查 daemon Token 配置；配置修好后用户对 `failed` 项点重试（新 `seq`）即可，不自动用坏 token 刷重试 |
+| POST 超时/断连/5xx（含 500 JSON）/非 JSON 响应或进程崩溃遗留 `in_flight` | 一律 **`unknown`**（D20/D22）：不自动重 POST；`known_server_id` 非空的直接按快照读回补 `success` 账本闭环；无 `known_server_id` 的只读快照宽窗口查候选存 `in_flight.candidate_json`，候选行在 changes 打 **`origin:"hold"` + `hold:` ref** 让手机挂起防临时双账，人工选 A 绑定 / B1 重放一次 / B2 退回手机 `failed` |
+| daemon 并发运行 / cron 重叠触发 | 入口非阻塞 `flock` 未拿到立即退出；`in_flight` PK `(device_id, seq)` 原子 INSERT 认领 + 认领前查 `replay_ledger`/`in_flight` + 进程内同 seq 无并发在途 POST；单 Mac 运行约束（D17） |
+| LIST 字典序（`10<2`）或 LIST 超 1000 分页截断 | 所有 LIST **循环处理 `IsTruncated`/`ContinuationToken` 全分页**；outbox/acks key 12 位零填充 seq；daemon 按 `(deviceId, 数值seq)`、手机 acks 按数值 `seq` 排序；changes key 用 `<12位batchSeq>-<13位ts>` 配 `start-after=last_changes_key` 并按 `batchSeq` 数值处理 |
+| 灾难重建后 outbox `seq` 复用撞旧账本 | `max_issued_seq` 与插 outbox 同事务持久化分配；`device_state` 在删桶内 `outbox` 前更新；重建取 `max(本地保留, device_state.maxReplayedSeq(404 按 0), 桶内/导回 outbox 最大 seq) + 100`（D18） |
+| daemon `state.db` 损坏/丢失（账本或 `batchSeq` 丢失） | 防：`state.db` 每日私有桶备份 + `daemon_state.json` 高水位；有备份恢复置 `state_db_restored_from_backup` 对残留未命中 outbox 先走 `unknown` 核查；无备份全毁 → **人工**隔离桶内残留 outbox、新建 `state.db`（`batchSeq` 取历史最大+1000）、`manifest.epoch +1` 导新 bootstrap；手机发现 `epoch` 变化走情形 C re-bootstrap 并把本地未确认任务转人工核对列表（不自动重推旧任务、不复用旧 seq），见 §8.4.2/§8.4.3 |
+| daemon 重复收到同一 outbox（重推/残留） | `replay_ledger` 命中（`success` 或 `failed`）→ 跳过 POST，按账本 `ack_body` 确保 ack 对象存在并清理残留 outbox（D9/D15） |
+| ack 丢失 / 桶内 ack 对象异常缺失 | 账本存完整 `ack_body` + `confirmed`；每轮全分页 LIST `acks/`，对 `confirmed=false` 而桶内缺失的从账本重 PUT（D15） |
+| 手机应用 ack 成功但 `PUT confirm/` 失败/崩溃 → 下轮重收同一 ack | 手机入口幂等（`outbox.status=='acked'/'abandoned'` 或 `id_map` 已有映射 → 跳过重放 re-key、幂等置 `pending_confirm=1` 继续下一 seq）+ 删插 re-key 可重入 + `pending_confirm` 持久化直到 PUT `confirm` 成功才清（D24） |
+| `confirm/` 对象堆积或清理顺序错误丢确认 | 手机仅在有 `pending_confirm` 行时 PUT；daemon 每轮**先处理 `confirm/`**：`state.db` 单事务置 `confirmed=true` → DELETE `acks` →（`ignoredSeqs` 删残留 `outbox`）→ DELETE 该 `confirm` 对象（崩溃重读完全幂等，绝不先删 `confirm`） |
+| changes 先于 acks 到达（乱序） | 手机周期内先 acks 后 changes；条件① `(origin in ('replay','hold')) && isPendingRef(replayRef)` 跳过并写 deferred；**补应用只处理 `!isPendingRef(deferred.replay_ref)` 的行**，与本轮未跳行按 `(table_name, record_id)` 取最大 `batch_seq` 合并、事务外取齐批次信封、单事务落库并删已落库 deferred（D11，杜绝同轮无条件落库 B1） |
+| 多设备/换机 `replayRef` 误命中 | `isPendingRef` 先校验解析出的 `refDeviceId == sync_state.device_id`，不等直接返回 false；本机查不到对应 `outbox` 行也返回 false（D11/H2） |
+| 回放记录在 re-key 前收到后续在线编辑（W2/V1） | 条件② `(table_name, recordId)` 在 deferred 且 `isPendingRef(deferred.replay_ref)` → 跳过并更新 `batch_key`/`batch_seq`（保留原 `replay_ref`）到**实际包含该行的最新批次**；re-key 后补应用按最大 `batch_seq` 落库为最新编辑版本；re-key 完成后的后续编辑（已 acked）正常合并 upsert（V1/V4/V7-1） |
+| re-key 撞 PK / 缺服务端字段 / 提前删 deferred | ack 携带 D14 读回的两腿 `transaction` 完整行、`tag_index` 完整行、`notes` 完整行；re-key 单事务**先删临时行再插 ack 完整行** + `id_map` + `outbox acked`，**不删 deferred**；重建路径本地无 `X1` 走分支 B 不覆盖本地已有更新行（D13/V7-1/B3） |
+| 补应用版本回退或跨网络持锁失败半落库 | 合并只取 `batch_seq` 最大者（数值比较）；所需批次信封在**事务外**先全部 GET 齐（失败整轮中止、游标不动）再开短事务一次落库删 deferred 推游标（B4/N10） |
+| changes 发布在 PUT 后、指纹落库前崩溃（含回退值 A→B→A） | **`pending_batch` 事务性发件箱**（D21）：`pending_batch` 先落 `state.db` 提交后才 PUT；未提交指纹前崩溃则下轮用**同 `object_key` 同 `envelope_bytes`** 重 PUT 直到成功，成功后同事务应用 `hash_delta` 到 `snapshot_row_hash` 并删 `pending_batch`；`pending_batch` 未清前不发新 diff 批次 → `S_{k-1}→S_k→S_{k+1}` 链式不断、打标字节冻结（V7-2/F6 升级） |
+| bootstrap 快照与游标错配 / 换机丢增量（M3/B3） | bootstrap 直接序列化完成同轮 diff 发布后的同一份 `S_boot` 内存快照，内嵌当前已发布 `lastChangesKey`/`batchSeq` 与 `epoch`；`manifest.json` 记录 `bootstrapKey`；手机游标只从信封初始化（D16） |
+| 本地重算余额 ≠ 服务端 `balance` / 公式错算 / 显示跳变 | 本地 Σ 按 §7.4 精确表（`MODIFY_BALANCE` 用 `related_account_amount`、每行只计自身 `account_id`）；`account.balance` 列保留服务端原值不改写；UI **恒显示本地 Σ**，不一致仅提示（在途含未确认草稿或人工核对，引导回网页版），不回切显示值（D5/N4） |
+| 飞行模式首页报错卡片/toast、图片或自定义图标破图 | `services.ts` 单一路由层覆盖模板/账户/分类/详情/profile/概览 5 接口等，2 个复杂统计卡片在 `overview.ts` 本地短路隐藏+文案；repo 省略 `pictures` 不请求 `/pictures/*`；`getAllUserCustomIcons` 返回成功空列表回退默认图标（N5/F8/N9） |
+| P2 两端改同一笔 | LWW 三元组，败方进 conflict_copy；删除优先；转账整单元 LWW（P2） |
 
 ---
 
@@ -701,182 +1036,207 @@ v6 补充（审核 B1）：
 
 ### 11.1 git / fork 卫生（已落实）
 
-- `.git/info/exclude` 已含：`docker-data/`、`docker-compose.yml`（签名密钥）、`backup/`、工具目录；新增敏感文件（keystore、daemon config/state.db、APK）一律先排除
-- push 前 `git show --stat` 复核；fork 公开，文档用占位符
+- `.git/info/exclude` 已含：`docker-data/`、`docker-compose.yml`（签名密钥）、`backup/`、工具目录；新增敏感文件（Android `keystore`、`sync-daemon/config.yaml`、`sync-daemon/state.db*`、APK 构建产物、本地 daemon 快照临时文件）一律加入 `.git/info/exclude` 或确认在 `.gitignore` 内
+- `plans/` 下文档只写占位符，不写真实 AK/SK、签名密钥、真实 tailnet 主机名或内网 IP（本文示例统一 `localhost`/`127.0.0.1` 与占位符）；push 公开 fork 前 `git status` + `git show --stat` 复核；方案与 `reviews/` 是否提交公开 fork 见 §16 待拍板第 4 项
 
-### 11.2 凭据与权限（v2 修正）
+### 11.2 凭据、数据最小化与权限（v11 补充）
 
-- **七牛侧**：桶级最小权限子账号密钥；手机 Keystore 保管；可随时吊销轮换；配置二维码导入
-- **API 侧（审核 B5）**：API Token 是**账号全权限**，scope 机制只对 NORMAL token 生效——"最小权限"在 API 侧做不到。缓解：daemon 只访问 localhost；token 存 macOS Keychain；可选启用 IP 白名单（`pkg/middlewares/api_token_ip_limit.go`）
-- 泄露影响面：同步桶内是账本明文 → 桶必须私有、全链路 HTTPS
+- **七牛侧**：桶级最小权限子账号密钥（限定专用私有同步桶读写）；手机存 Keystore（通过配置二维码导入，避免手敲与聊天工具明文传输）；可随时在七牛后台吊销轮换
+- **API 侧**：API Token 是**账号全权限**（scope 只对 NORMAL token 生效），最小权限在 API 侧做不到。缓解：daemon 只访问 `localhost`（容器映射到本机回环地址，不暴露公网）；token 存 macOS Keychain；可选启用 API Token IP 白名单（`pkg/middlewares/api_token_ip_limit.go`）；发现 401/403 不自动重试刷接口
+- **数据最小化**：`user` 表在 daemon 导出快照/changes 时使用 §9.2 列白名单，**绝不把 `password`（密码哈希）、`salt` 同步到七牛或手机本地库**；附件图片 P1 不上传也不拉取二进制（七牛桶内只有结构化账目与元数据，无照片）
+- 泄露影响面：桶内仍有账本明文账目（流水金额/账户/备注）与 `ack_body`，桶必须**私有**、全链路 HTTPS；`daemon-backup/state-*.db.gz` 备份也必须在同一私有桶内，不入 git、不开公开读
 
 ### 11.3 设备丢失
 
-应用锁（P2 加 Capacitor 侧锁屏）；吊销七牛密钥切断同步；Android FBE 覆盖本地文件。
+应用锁（P2 加 Capacitor 侧锁屏，前端原有 applicationLock 依赖 NORMAL token 加解密，本地模式需单独适配后再开启，P1 不开启应用锁）；手机丢失时立即在七牛后台吊销子账号 AK/SK 切断同步桶访问，并吊销/更换 ezBookkeeping API Token（防 daemon 配置泄露，手机本身不存 API Token——手机只持有七牛桶密钥与配置导入信息，后端 API Token 只在 Mac daemon 本地，攻击面更小）；Android FBE 覆盖本地文件加密。
 
 ### 11.4 可选 E2EE（P3）
 
-payload AES-256-GCM，口令派生密钥；信封预留 `enc` 字段。P1 不做。
+payload AES-256-GCM，口令派生密钥；信封预留 `enc` 字段。P1 不做（桶私有 + HTTPS）。
 
 ---
 
-## 12. Schema 演进治理（v2 修正）
+## 12. Schema 演进治理（v2 框架 + v11 白名单探测）
 
-**事实**：服务端无版本表，xorm Sync2 只加列/加索引不删列（审核 B3）。
+**事实**：服务端无版本表，xorm `Sync2` 只加列/加索引不删列（审核 B3）。
 
 | 层 | 机制 |
 |---|---|
-| 服务端 | daemon 启动做**关键表/列存在性探测** + 记录已知列集合；发现未知新列 → 告警提示评估；关键列缺失 → 停同步 |
-| 本地 App | `PRAGMA user_version` + 迁移器 |
-| 协议 | manifest `schemaVersion` + 信封 `v`；不兼容 → 停同步告警 |
+| 服务端 / daemon | daemon 启动对 10 张镜像表做**关键列与列集合探测**（对照 `pkg/models` 编译时已知列集合）：关键列（PK、`uid`、`deleted`、`transaction_time`、`account_id`、`amount`、`related_account_amount` 等）缺失 → **立即停同步并告警**（宁可停不可写坏数据）；发现未知新列 → 记告警提示评估是否纳入镜像/`user` 白名单（未知列不影响快照按已知导出列读取与哈希计算，但手机本地按现有列读写；若上游新业务依赖新列语义则人工评估后升版） |
+| 本地 App | `PRAGMA user_version` + 顺序迁移器；本地新增表/列变更必须写迁移并在 §14 测覆盖旧库升级 |
+| 协议 | `manifest.json` 的 `schemaVersion` 与信封 `v`：不兼容协议版本 → 停同步提示升级 APK/daemon，不强行解析；`epoch` 负责状态世代隔离（§8.4），与 `schemaVersion`（结构格式版本）职责分开 |
 
-上游合并流程（每 1~2 个月）：fetch → main 快进 → android merge（冲突仅在 §6.4 文件）→ 检查 models 变更补迁移 → 构建 APK + 回归 → push。原则：**宁可停同步，不可写坏数据。**
+上游合并流程（每 1~2 个月）：`git -c http.proxy= -c https.proxy= fetch upstream` → main 快进 → `android` merge upstream/main（冲突主要只在 §6.4 允许的前端文件）→ 检查 `pkg/models` 变更并补 `src/offline/db` 迁移/白名单/列映射 → 构建 APK + 跑 §14 回归 → push origin `android`（公开 fork 前先确认隐私项）。原则：**宁可停同步，不可写坏数据。**
 
 ---
 
 ## 13. Git 工作流（已就绪）
 
-origin=fork（push 目标）、upstream=官方（push 已禁用）；main 纯净、android 开发；已同步至 6f694f26。代理 127.0.0.1:7897 未运行时用 `git -c http.proxy= -c https.proxy=` 单次绕过，不改全局配置。
+origin = 用户 fork（YohanLiu/ezbookkeeping，push 目标）、upstream = 官方（push 已禁用）；`main` 保持纯净跟上游、`android` 承载 Capacitor + 离线同步开发；代码基线已同步至上游 `6f694f26`（当前分支 HEAD `72896376` 在其上仅含 `plans/` 文档提交）。git 全局代理 `127.0.0.1:7897` 未运行时，网络操作用单次 `git -c http.proxy= -c https.proxy= ...` 绕过直连，不改用户全局 git 配置。`plans/2026-12-android-offline-sync.v*.bak.md` 类本地备份若存在勿提交公开 fork（v11 起直接靠 git commit 留档，不再生成未跟踪 `.bak.md`）。
 
 ---
 
-## 14. 测试与验收
+## 14. 测试与验收（v11）
 
-- 单测：re-key 原子性（单事务，含转账互指/tag index 删插/notes）、余额重算与**漂移时恒显示本地 Σ 不跳变**（含 MODIFY_BALANCE/跨币种/子账户）、outbox 显式 `seq` 分配与 `max_issued_seq` 同事务持久化、数值 seq 排序（12 笔混序 LIST 输入）、`isReplayPending` 判定（`outbox.status != 'acked'`）、int64 字符串往返、回放账本去重、**快照逐表 diff（含 `deleted` 变化与内容哈希）**、**deferred 合并去重取最大 `batch_seq`**、**deferred 清理时机（re-key 不删、补应用同事务删）**、**`batchSeq` 先落库跳号不复用**
-- 集成（双设备模拟 + 测试桶/MinIO）：并发新增、断网重连、ack 丢失补发（账本驱动）、容器重启后重复回放、**双 daemon 并发启动 flock 互斥与 `in_flight` 原子认领**、**同秒服务端槽位边界构造（非调本地序号）**、**灾难重建后 seq 高水位恢复（含全 ack 后丢库）**、**bootstrap 恢复（初始化 `last_batch_seq` 与 `last_changes_key`）**、**软删同步**、**带标签转账乱序（第二腿/子表行不提前落库、re-key 不撞 PK）**、**版本不回退回归**、**跨天 `in_flight` 恢复**、**乱序路径服务端字段补齐对拍**、**指纹/PUT 崩溃窗口重发仍带 replay 标且幂等**、**离线图片占位不发请求**
-- 对拍：N 轮同步后手机库与官方库逐表 diff 为零（余额、标签索引一并核对）
-- 手工回归：§5 P1 清单全过 + 网页版正常 + APK 冷启动离线可进
+- **单测（纯逻辑可脱离真机跑）**：
+  - 临时负数 ID 分配（`MIN-1`：连续分配、跨表 `tag_index_id` 独立、重启后、时钟回拨后、删除中间行后均不撞 PK）与 int64 字符串往返（>2^53 的 63bit ID 精确不丢位）；
+  - `isPendingRef` 全分支（普通 ref 与 `hold:` 前缀；本机/他机 `deviceId`；outbox 状态 `pending`/`pushed`/`failed`/`acked`/`abandoned`/查无此行；非法 ref 格式）；
+  - 跳过条件①/②与 deferred UPSERT（条件②保留原 `replay_ref`、只在实际含该行的批次更新 `batch_key`/`batch_seq`）+ **补应用谓词 `!isPendingRef`** + 按 `batch_seq` 数值合并去重（构造 `batch_key` 字典序与 `batchSeq` 不一致的输入验证只用数值）；
+  - re-key 分支 A（有 `X1` 删插）与分支 B（无 `X1` 不覆盖本地已有更新行、缺行插入）与重复 ack 入口幂等；`outbox` 状态机（`failed` 才可重试/放弃、重试新 `seq` 沿用 `local_id`、旧行 `abandoned`）与 `pending_confirm` 清零条件；
+  - **Σ 精确公式**（非期初 `MODIFY_BALANCE` 用 `related_account_amount`、跨币种转账两腿 `Amount` 按各自 `account_id` 计、软删行排除、本地临时行包含）且 `account.balance` 列不被改写；
+  - `TransactionInfoResponse` 组装映射（DB type 5→API type 4 与字段映射、`time` 秒 vs `timeSequenceId`、省略 `pictures`、`editable:false`）；
+  - `isTooMuch` / 顺延逻辑对拍构造（用物理行包括软删行占槽）与 D20 结果分类器（200 success、400 JSON、401 JSON、500 JSON `ErrOperationFailed`、502 HTML、超时 EOF → 前三类非 5xx 4xx 进 `failed`、后三类进 `unknown`）；
+  - `pending_batch` 状态机（同 key 同字节重发、`hash_delta` 只在 PUT 成功后提交、`last_issued_batch_seq` 单调）；`user` 白名单过滤与 BLOB 列 UTF-8 原字节往返哈希稳定。
+- **集成与故障注入（双端模拟 + 测试桶/MinIO + 本地测试容器）**：
+  - §5 P1 验收中全部加粗专项测试逐项自动化/半自动化（重复回放、容器重启去重失效、服务端 goroutine 延迟完成、`unknown` 全程 0 自动重 POST、`hold` 挂起防 X/Y 与确认后释放、两表互斥、`pending_batch` A→B→A、bootstrap 同源游标 A→B→A、乱序 ack 跨多轮未到 + 批次 M 新编辑合并、ack 重收与 `confirm` 崩溃恢复、>1000 LIST 分页与 `confirm/` 消费清空、`epoch` 重置隔离与人工核对重记、整库恢复与全新安装两条恢复路径）；
+  - LIST 分页分页大小强制设为 2 或小页模拟 `IsTruncated` 多页（不用真造百万数据也能全覆盖分页逻辑，再补一次真 >1000 对象测试桶验证）；
+  - 进程 kill 点矩阵：daemon 在 `in_flight` INSERT 后 POST 前、POST 响应收到后 `known_server_id` 落盘前/后、`pending_batch` 落盘后 PUT 前/PUT 成功后提交 `snapshot_row_hash` 前/提交后各 kill -9 一次；手机在本地 re-key 提交后 PUT `confirm` 前、changes 合并事务外 GET 中途断网各测一次。
+- **对拍**：N 轮同步（含正常顺序、乱序注入、`unknown` 人工处理后、重试/放弃后）且所有 `outbox` 进入终态无在途后，手机本地镜像表与官方库快照**逐表逐行按主键 diff 为零**（`deleted`、两腿字段、`tag_index`、`notes`、`created_unix_time` 等全部一致；`user` 按白名单列 diff），各账户本地 Σ 与 `account.balance` 一致（无历史漂移时），手机 UI 显示余额与服务端一致。
+- **手工回归**：§5 P1 清单全过 + 网页版完全正常未受影响 + APK 冷启动飞行模式可进且无任何后端 API/图片请求 + 断网重连自动追平。
 
 ---
 
-## 15. 风险登记册（v8 扩充）
+## 15. 风险登记册（v11）
 
-| 风险 | 等级 | 缓解 |
+| 风险 | 等级 | 缓解（对应决策/章节） |
 |---|---|---|
-| **ID 映射缺失/re-key 失败 → 重复记账** | 高 | 临时负数 ID + 持久化回放账本 + ack 幂等闭环 + 重复回放测试（P1 验收项） |
-| **daemon 并发/重叠运行 → 去重双穿、双 POST 或 batchSeq 争抢**（v8） | 高 | 入口非阻塞 `flock` 单实例锁 + `in_flight` PK `(device_id, seq)` 原子 INSERT 认领 + 同 seq 无并发在途 POST（F1/D17） |
-| **灾难重建后 seq 复用 → 命中旧账本静默错配**（v8） | 高 | `max_issued_seq` 同事务持久化分配；`device_state/<deviceId>.json` 记录账本最大 seq；重建取多源最大值加安全余量（F2/D18） |
-| **changes/acks 乱序 → 手机端重复**（v8 修正） | 高 | 先 acks 后 changes + `isReplayPending(replayRef)`（`outbox.status != 'acked'`，对条件①/②统一可执行判定）+ deferred 合并取最大 `batch_seq` 补应用 + 乱序注入测试（R1/V1/W2/B3/F7） |
-| **软删抓不到 → 手机永不删账**（v6） | 高 | changes 改为快照逐表 diff（含 `deleted` 变化）；watermark 仅作展示（B1） |
-| **ack 必填字段拿不到**（v6） | 高 | 整批 POST 后统一快照读回再发 ack（D14）；ack 带 `relatedServerId` + `serverTagIndexes[]`（B2） |
-| **re-key 撞 PK / 第二腿与子表行重复**（v6） | 高 | 信封按 `replayRef` 覆盖全部行；re-key 单事务先删本地临时 tag_index 行再插服务端完整行（B3） |
-| **补应用版本回退**（v8 修正） | 高 | deferred 与当轮未跳行合并去重取最大 `batch_seq`；`deferred_replay` 主键 `(table_name, record_id)`（B4） |
-| **崩溃恢复时间窗基准错**（v6） | 中 | `in_flight` 存 `req_time_sec`，窗口按请求秒；多候选不可唯一配对整组转人工（M1） |
-| **ack 补发断环**（v6） | 中 | 账本存 `ack_body` + `confirmed`，不依赖 outbox 重传（D15/M2） |
-| **bootstrap 漏增量**（v6） | 中 | 快照信封内嵌 `lastChangesKey`，手机游标只从快照读取（D16/M3） |
-| **re-key 删 deferred → 服务端字段永久缺失**（v7） | 高 | re-key 不删 deferred；补应用遍历全部剩余行并在同事务删行（V7-1） |
-| **指纹先落库后 PUT → 永久漏批**（v7/v8） | 高 | `batchSeq` 先落库 → PUT changes 成功 → 再更新 state.db 指纹；打标由账本 `confirmed=false` 推导（V7-2/F6/D19） |
-| **`batch_key` 字典序误判新旧**（v7） | 中 | 批次信封 `batchSeq` + 定长零填充 key；一律按数值比较（V7-3） |
-| **回放记录后续编辑被吞**（v4） | 高 | 删除 id_map/outbox.server_id 永久跳过；其余一律 upsert；新增"后续编辑同步"验收（V1） |
-| **跳过导致服务端字段/标签索引缺失**（v6 修正） | 中 | deferred 与当轮 changes 合并补应用（B4）；re-key 单事务先删本地临时 tag_index 行再插服务端完整行；ack 回传 `serverTagIndexes[]`（B2/B3） |
-| **acks 清理空转**（v4） | 低 | 独立 `confirm/` 前缀确认对象，不依赖新 outbox 推送（V2） |
-| **崩溃恢复按精确时间漏配**（v4） | 中 | 匹配键改秒级时间窗 + 判不准转人工（V4） |
-| **daemon 崩溃窗口 → 重复记账**（v3） | 高 | `in_flight` 预写 + 窗口内 clientSessionId 重试 + 超时先查服务端（R2） |
-| **服务端顺延时间未回传 → 镜像错位**（v3） | 中 | ack 回传最终 `transaction_time`（含两腿）+ 时间顺延对拍（R9） |
-| **回放撞 UNIQUE(uid, transaction_time)**（v8 口径） | 中 | 服务端单次顺延重试（`+998` 边界报 `ErrTooMuch`；跳下一秒再撞报 DB 错）→ 失败 ack + 人工处理路径；spike 实测槽位边界（F4） |
-| **LIST 字典序导致 outbox 乱序回放**（v8） | 中 | outbox/acks key 12 位零填充 + LIST 后按数值 seq 显式升序排序（F3） |
-| **崩溃重发丢失 replay 标记**（v8） | 中 | 打标纯由账本行 ID 集合 + `confirmed=false` 推导，不存独立已打标布尔位（F6/D19） |
-| **余额两套值来回跳 / 在线直连双写路径**（v8） | 中 | 手机恒显示本地 Σ（漂移仅告警）；P1 手机无论在线离线写入恒走本地库 + outbox（F5/F8） |
-| **七牛 S3 签名兼容性不确定** | 中 | spike 先行（D10）；失败则按实测换签名/SDK |
-| **外网流出无免费额度** | 低 | 增量协议流量极小（几分钱级）；保守口径已写入 §8.5 |
-| 外部直读生产库撞锁 | 高→低 | Backup API 快照（D8），不直读 |
-| 上游重构前端/改表结构 | 中 | 侵入点收口 + 列探测停同步 + 小步勤合并 |
-| 手机时钟错乱 | 中 | P1 无 LWW 不受影响；P2 用 max(远端+1)+hlc |
-| API Token 泄露（全权限） | 中 | localhost + Keychain + IP 白名单 |
-| 图片接口禁用 API Token（P2） | 低 | P2 另设路径（NORMAL token 或直传对象存储+元数据经 API） |
-| keystore 丢失 | 低 | 异地备份 |
-| Mac 磁盘损坏 | 高→低 | 开工前先手动备份 db 上七牛（任务 1）；落地后七牛天然全量副本 |
+| ID 映射缺失 / re-key 失败 → 重复记账 | 高 | 临时负数 ID（事务内 `MIN-1`）+ 持久化 `replay_ledger` + 删插式幂等 re-key（D13/D24）+ ack 完整行自给 + 重复回放验收 |
+| **乱序 changes/ack 导致双账或卡死（v8 曾被无条件补应用击穿）** | 高 | 先 acks 后 changes + 统一 `isPendingRef`（含 `deviceId` 校验）条件①② + **补应用仅处理 `!isPendingRef` 的 deferred** + `batch_seq` 最大合并单事务落库（D11）；§5 多轮乱序强测 |
+| **崩溃恢复盲目重 POST → 重复记账（内存去重不可靠）** | 高 | D20/D22 `unknown` 禁自动重 POST；`known_server_id` 已知 ID 自动补账；未知结果快照只读查候选 + `hold:` 挂起防手机临时双账 + 人工确认（§9.2.1）；G6 对齐 |
+| **daemon 回放漏时区头必被服务端拒（N1）** | 高→已闭环 | D6/D20 强制 `X-Timezone-Offset: <payload.utcOffset>`（分钟）；§16 spike 第 6 项与 §5 验收实测确认 |
+| **离线账早于账户 `MODIFY_BALANCE` 被拒（N2）** | 高→已闭环 | §1.1/N6/§10 写明 `:2755-2769` 约束；daemon 快照预检原因码 `before_balance_modification`；用户确认改时间新 `seq` 重试或放弃，禁静默改时间 |
+| **deferred 清理时机错误 → 字段缺失或提前落库（V7-1/V10-B1）** | 高 | re-key 永不删 deferred（D13）；补应用过滤 `!isPendingRef(r.replay_ref)`（D11）落库后同事务删 deferred；ack 完整行双保险 |
+| **补应用把新编辑覆盖回旧版（B4）** | 高 | `(table_name, record_id)` 主键单行 UPSERT + 按 `batch_seq` 数值取最大合并 + 事务外取齐信封再单事务落库 + 游标单调推进 |
+| **changes 发布崩溃窗口漏批/丢 replay 标/A→B→A 断链（V7-2/F6 升级）** | 高 | `pending_batch` 事务性发件箱（D21）：同 key 同字节重发至 PUT 成功 → 同事务推进 `snapshot_row_hash`；打标冻结在 `envelope_bytes` 中 |
+| **bootstrap 快照与游标不一致（M3/v10-B3）** | 高 | 同源 `S_boot` 直接序列化 + 内嵌当前已发布游标与 `epoch`（D16）；`manifest.bootstrapKey` 定位；手机只从信封初始化游标 |
+| **`state.db` 全毁丢账本或 `batchSeq` 回退锁死手机（N8）** | 中-高 | `state.db` 每日私有桶备份 + `daemon_state.json` 高水位 + `state_db_restored_from_backup` 未命中项走 `unknown` 核查 + 无备份时人工 `epoch+1` 隔离重建与手机 re-bootstrap 人工核对（D25/§8.4.3） |
+| **灾难重建 outbox `seq` 复用撞账本（F2）** | 高→低 | `max_issued_seq` 同事务分配 + `device_state` 先写后删 outbox（404 按 0）+ 多源 max + 100 余量（D18） |
+| **失败重试撞旧账本空转 / 放弃残留脏行（N5）** | 高→低 | D23 闭环状态机：重试新 `seq` 沿用 `local_id`、旧行 `abandoned` 通知 `ignoredSeqs`；放弃仅限 `failed` 清临时行；`unknown` 禁直接重试/放弃 |
+| **ack 重收非幂等撞 PK 队头阻塞（N6）** | 高→低 | D24 入口幂等短路 + 删插可重入 re-key + `pending_confirm` 持久化清零闭环 |
+| **`unknown` 候选在人工确认前同步到手机造成临时双账（修稿自查）** | 中→低 | `origin:"hold"` + `replayRef:"hold:<dev>:<seq>"`（D19）配合 `isPendingRef`（`status IN ('pending','pushed')`），核查结论出来立即释放不卡死 |
+| **多设备 `replayRef` 误命中（v10-H2）** | 中→低 | `isPendingRef` 首查 `refDeviceId == sync_state.device_id`、查不到 `outbox` 返回 false（D11） |
+| **S3 LIST 超 1000 单页截断静默漏同步 / `confirm/` 堆积（N3）** | 高→低 | 全 LIST 强制分页（§8.1）+ changes key `batchSeq` 前置与 `start-after` + `confirm/` 有确认才发、消费即删按序清理（D25） |
+| **daemon 并发/重叠运行 → 双 POST 或 `batchSeq` 争抢（F1）** | 高→低 | 单机 `flock` 非阻塞 + `in_flight` 原子 INSERT + 账本/`in_flight` 双查 + 进程内同 seq 无并发在途 POST（D17）；`batchSeq` 由单实例串行 `pending_batch` 分配 |
+| **软删抓不到 → 手机永不删账（B1）** | 高→低 | 快照逐表行哈希 diff（含 `deleted` 列）生成 changes（D8），不用 `updated_unix_time` 扫描 |
+| **ack 缺字段 / 时间取错秒字段（B2/M1）** | 高→低 | D14 整批后统一快照读回完整行；`serverTransactionTime` 取 `transaction_time` 序列值不取秒 `time`；`payload.time` 恒 Unix 秒 |
+| **服务端顺延时间未回传 / 同秒槽位边界误判** | 中 | D12/D14 ack 回传服务端最终 `transaction_time`；§7.5 精确槽位口径（含软删占槽、第二腿无重试）+ §5 物理行槽位测试 |
+| **余额两套真值跳变或 Σ 列引用错算（F5/N4）** | 中→低 | D5/§7.4 恒显示本地精确 Σ，`account.balance` 仅作服务端对照基准不被覆盖，漂移仅告警；跨币种 Σ 单测对拍 |
+| **前端适配漏调用点 / 鉴权 reload / 图片或图标破图（F8/N9）** | 中→低 | `services.ts` 单一路由层 + 模板/profile/详情/自定义图标全清单覆盖（§6.4）；适配器 `await dbReady`；本地模式短路鉴权清态 reload 与 token 刷新；省略 `pictures` + 自定义图标空列表回退（§6.5） |
+| **密码哈希/盐进入七牛或手机库（N9）** | 中→低 | `user` 表列白名单剔除 `password`/`salt`（§9.2）+ 验收断言不含敏感列（§11.2/§5） |
+| **七牛 S3 签名/分页/覆盖语义兼容性不确定** | 中 | spike 先行（D10）；`pending_batch` 重发依赖“同 key PUT 覆盖语义”（标准 S3 覆盖写，spike 实测确认；若开启桶版本控制需确认 LIST 默认行为只返回最新版本） |
+| **cron 频率过高耗尽 LIST/PUT 免费额度** | 低 | cron ≥ 5 分钟硬约束（§8.5 换算：1 分钟 3 前缀 LIST 约 13 万次/月超额度）+ 配额监控 |
+| **外部直读生产库撞锁 / hot journal** | 高→低 | Backup API 快照到临时文件（D8/§9.2），失败本轮跳过下轮重试，不碰生产库 journal |
+| **上游重构前端/改表结构** | 中 | 改动收口 `services.ts` + 少量定点 store 适配（§6.4 表）+ 列探测停同步（§12）+ 小步勤合并 |
+| **手机时钟错乱** | 低 | 临时 ID 用 `MIN-1` 不依赖时钟；P1 无 LWW 时间裁决不受影响；本地序号仅展示；P2 LWW 用 HLC |
+| **API Token 泄露（账号全权限）** | 中 | 仅存 Mac localhost + Keychain + IP 白名单可选（§11.2）；手机不持有 API Token |
+| **keystore 丢失 / Mac 磁盘损坏** | 中 | keystore 异地备份私有桶（§6.3）；任务 1 先手动备份生产库 db 上七牛（立即做），落地后桶内天然有快照/changes/私有备份 |
 
 ---
 
-## 16. 待确认 / spike 验证项
+## 16. 待确认 / spike 验证项（v11）
 
-开工前拍板：
-1. 七牛桶：新建 `ebk-sync` 私有桶？区域/endpoint？子账号密钥可否创建？
-2. P1 范围确认：离线只新增（含转账）、禁 MODIFY_BALANCE、编辑删除回家在线做
-3. daemon 语言 Go（建议，可参照上游 models）
-4. 设计文档是否提交 fork
+开工前拍板（需你确认）：
+1. 七牛桶：新建专用私有桶 `ebk-sync`？区域/endpoint？桶级最小权限子账号 AK/SK 可否在七牛控制台创建？
+2. P1 范围确认：手机端**只新增**收入/支出/转账（在线离线都走本地+outbox）；禁 `MODIFY_BALANCE`；**手机端在线离线都禁编辑/删除旧记录**（去网页版改）；P1 **不看图片也不传图片**（显示网页版查看提示）
+3. daemon 语言 Go（建议，可直接 import 上游 `pkg/models` 做列名/结构体对照，自写 xorm/sqlite 快照只读读取）
+4. 设计文档与 `plans/reviews/` 审核文件是否提交公开 fork（建议只本地保留或私有分支；提交前确认无任何真实桶名密钥与内网主机名）
+5. **确认接受 `unknown` 人工核查交互**（G6“零自动重复”的代价：HTTP 200 已拿到 ID 的崩溃恢复**全自动**；只有“POST 发出去但没拿到 HTTP 200 响应”的极端情况需要在 Mac 本地核查页点一次“是这笔/未入账”，不再用自动重试赌去重缓存）
 
 spike 必须实测（D10）：
-5. 七牛 S3：SigV4 是否可用 / path-style / region 填法 / If-Match 条件写支持
-6. API 创建交易：返回 ID 行为、转账两腿 ID、`clientSessionId` 去重是否启用（`EnableDuplicateSubmissionsCheck` 当前配置）、重复提交返回内容
-7. Backup API 对生产库快照：锁行为、耗时、与后端写入并发安全性
-8. ~~回放撞唯一索引时服务端实际行为~~ **已由代码得出结论（v8 精确化）**：冲突时按 `sameSecondLatest+1` 重试一次（`transactions.go:2787-2829`）；仅当重试时 `sameSecondLatest=+998` 报 `ErrTooMuchTransactionInOneSecond`（`:2815-2816`），`+999` 已占时主腿跳下一秒 `+1000`（若下一秒该位置再撞则 `:2822` 报通用 DB 错）→ spike 实测确认边界行为，验收用例按服务端槽位构造（F4）
-9. `clientSessionId` 去重命中时返回体是否含完整 id 与字段（预期返回已存在交易，`pkg/api/transactions.go:1390-1415`）
-10. 本地 `transaction_time` 生成规则与服务端归一 / 顺延行为对拍（§7.5）
-11. 快照逐表 diff 的耗时与内存占用（7000 行量级）；网页软删后下一轮 diff 是否稳定捕获（B1 回归）
+6. **七牛 S3**：SigV4 是否可用 / path-style 还是 virtual-host / region 填法 / `If-Match` 条件写是否支持 / **LIST 单页上限、`IsTruncated` 与 `continuation-token`、`start-after` 实测行为** / 同 key PUT 覆盖写语义（含是否默认带版本控制）/ DELETE 不存在 key 返回码
+7. **回放 HTTP 契约与 D20 判据实测**：`POST /api/v1/transactions/add.json` 带 `X-Timezone-Offset` 成功落库与缺头报 `ErrClientTimezoneOffsetInvalid` 实测；返回 `id`/`timeSequenceId`（序列值）与 `time`（秒）；`EnableDuplicateSubmissionsCheck` 当前实际配置值与去重命中返回体；人为构造 **4xx**（分类不存在/金额非法/账户与分类类型不符）确认返回 JSON `errorCode` 且快照查无新行（确定性 `failed` 成立）；确认 **500 `ErrOperationFailed`** 包装路径（如人为制造二次插入失败）归 `unknown` 的策略不误伤正常流程
+8. **`MODIFY_BALANCE` 反向约束与 `TransactionEditScope` 实测**：账户存在一条 `MODIFY_BALANCE` 后，回放更早时间的普通交易确认返回 400 `ErrCannotAddTransactionBeforeBalanceModificationTransaction`；确认当前账号 `transactionEditScope` 值（默认 1 `ALL`）及受限值对老时间回放的拒绝行为
+9. **Backup 快照实测**：mattn/go-sqlite3 Online Backup 与 `VACUUM INTO` 对比（cgo 依赖、锁窗口、耗时、内存、临时文件清理）；与后端并发写冲突（SQLITE_BUSY 窗口）实测；D14 从快照一次读出主腿/第二腿/`tag_index`/`notes` 全字段核对
+10. **SQLite 驱动与本地 int64/分页实测**：`@capacitor-community/sqlite` 对十进制字符串参数绑定到 INTEGER 列、读回 `CAST(id AS TEXT)` 是否精确支持 63bit ID；BLOB 列（`notes.content`、`account.extend`）UTF-8 字节往返完全一致；7000 行 bootstrap 建库与全量 Σ 耗时实测
+11. **前端本地适配契约实测**：对照 `src/lib/services.ts` 与 store 实际消费字段，逐一核对 §6.4/§7.1.1 拦截方法清单的 camelCase 请求参数名与 result 结构（含模板 `tag_ids` 拆分与 `type` API 类型、`trim_*=true` 无嵌入对象、`getAllTransactionsByMonth` 返回 `{items,totalCount}`）；在浏览器/真机飞行模式冷启动抓网络面板确认**除七牛 S3 外 0 个请求发往 Mac 后端**（无 `/api/`、`/pictures/*`、自定义图标 URL）且无 toast 报错、无未捕获 rejection
 
 ---
 
-## 17. P1 实施任务分解（v8 重排）
+## 17. P1 实施任务分解（v11 重排）
 
-复杂度：S/M/L。顺序按审核 §5：先备份、再 spike、后开发。
+复杂度：S（小）/M（中）/L（大）。执行顺序按“先备份、再 spike、按实测微调后并行开发”：轨道 A（前端离线核心）、轨道 B（Capacitor 壳）、轨道 C（daemon）在任务 3 完成后**并行推进**，避免把 daemon 排在 APK 之后串行等待。
 
-| # | 任务 | 复杂度 |
-|---|---|---|
-| 1 | **手动备份 db 上传七牛**（零成本兜底，立即做） | S |
-| 2 | **spike**：七牛连通性（签名/path-style/region/条件写）+ API 创建/去重/ID 行为 + Backup 快照验证（§16 5-8） | M |
-| 3 | 按 spike 结果定稿 S3 客户端与读取方案，必要时微调本稿 | S |
-| 4 | `src/offline/db`：建库/镜像表/迁移器/int64 处理（浏览器调试用 sql.js；`sync_state` 含 `last_batch_seq` 与 `max_issued_seq`） | M |
-| 5 | `src/offline/repo` + adapter：本地读 + **首页概览聚合** + 分页语义复刻 + **离线图片占位** | L |
-| 6 | **本地模式恒定启用（在线离线写都走本地库 + outbox）** + 鉴权/刷新链路在本地模式绕开 + SW 禁用 + userstate 本地判定 | M |
-| 7 | `src/offline/outbox`：临时负数 ID + 转账原子写入 + **`max_issued_seq` 同事务分配 seq** + 余额重算（恒本地 Σ 显示） | M |
-| 8 | `src/offline/sync`：S3 客户端 + outbox 推送（12 位零填充 key）+ **acks LIST 后按数值 seq 排序应用** + **单事务 re-key（删临时 tag_index 行 + 插服务端完整行 + 改主键/时间 + acked，不删 deferred）** + changes 应用（`isReplayPending` 谓词跳过 + 未跳行与全部剩余 deferred 合并取最大 `batch_seq` 单事务落库并同事务删 deferred、推进 `last_batch_seq`）+ `confirm/` 确认对象 | L |
-| 9 | `android-app/`：Capacitor 工程/构建/签名/APK | M |
-| 10 | `sync-daemon/`：**`flock` 单实例锁** + **`in_flight` PK `(device_id, seq)` 原子 INSERT 认领与同 seq 无并发 POST** + state.db 回放账本（含 `ack_body` / `confirmed` / 行 ID 集合）+ 崩溃恢复（§9.2.1，`req_time_sec` 窗口）+ Backup 快照 + **逐表 diff 生成 changes（`batchSeq` 先落库再 PUT、PUT 成功后再更新快照指纹、按 `confirmed=false` 打标）** + 整批回放后统一快照读回（D14）+ ack（`relatedServerId` / `serverTagIndexes`）+ 账本驱动 ack 补发（D15）+ **`device_state/<deviceId>.json` 高水位写出** + outbox LIST 数值 seq 升序回放 + `confirm/` 处理 + 失败路径 | L |
-| 11 | 配置二维码 + 同步状态页（简版） | S |
-| 12 | 单测 + 双端集成对拍 + §5 验收（含重复回放/容器重启测试） | M |
+| # | 任务 | 轨道/复杂度 | 具体交付内容（对应章节） |
+|---|---|---|---|
+| 1 | **手动备份生产 db 上传七牛私有桶**（零成本兜底，立即做；可用 SQLite Online Backup API 或先停机/快照备份，不直拷可能正写的文件） | 前置 / S | 生产账本异地备份落七牛（不进 git）；验证备份文件可打开完整性（`PRAGMA integrity_check`）（§15） |
+| 2 | **spike 实测**（§16 第 6–11 项） | 前置 / M | 七牛 S3 签名/path-style/region/LIST 分页与同 key 覆盖实测报告；回放 API 时区头、错误 HTTP 状态码与 `errorCode`、去重开关、4xx vs 500 判据、MODIFY_BALANCE 反向约束、时区头缺失报错实测；Backup 快照锁窗口与耗时；`@capacitor-community/sqlite` 字符串绑定 63bit ID 精度验证（§16） |
+| 3 | 按 spike 结果定稿 S3 客户端实现与 daemon 快照读取库，必要时微调本稿 | 前置 / S | 更新 §8.1 S3 客户端选型与 §9.2 快照实现细节，更新 §3 决策若实测推翻假设 |
+| 4 | **`src/offline/db` 本地库与迁移器** | A / M | 10 张镜像表建表（列名 snake_case 对齐，`transaction` 不建 `UNIQUE(uid,transaction_time)`、保留 `transaction_id` PK；`user` 按白名单列建表）、`sync_state`/`outbox`（含 `pending_confirm`）/`id_map`/`deferred_replay`/`conflict_copy` 建表 DDL（§7.2）、`PRAGMA user_version` 迁移器、int64 字符串绑定与 `CAST(... AS TEXT)` 读取封装、`dbReady` Promise（§7.1/§7.2/任务 6 衔接） |
+| 5 | **`src/offline/repo` 与 VO/聚合映射** | A / L | 本地流水查询与 §7.1.1 精确分页/筛选/月度时区过滤、`TransactionInfoResponse`（`editable:false`、省略 `pictures`、DB/API `type` 转换）与模板 VO（`tag_ids` 拆分、模板 `type` 直取）组装、§7.4 精确 Σ 计算与缓存失效（不改 `account.balance` 列）、首页概览本地聚合 5 接口（`overview` 2 个统计卡片走 `overview.ts` 短路配合） |
+| 6 | **本地模式路由与生命周期接入（`services.ts` / `MobileApp.vue` / `userstate.ts` / `vite.config.ts` / `overview.ts` 定点）** | A / M | `EBK_OFFLINE=1` 构建变体与 SW 不注册（`MobileApp.vue:68-71`）；`userstate.ts` 本地设备会话与二维码配置持久化导入；`services.ts` 本地路由表（§6.4 全部读方法 + `getAllUserCustomIcons` 空列表 + `getProfile` + `addTransaction`）、非允许写方法硬拒绝、鉴权错误清态 reload 与 token 刷新队列短路、所有适配方法 `await dbReady`；`MobileApp.vue` 跳过 `refreshTokenAndRevokeOldToken`、初始化本地库与网络/同步触发；`overview.ts` 2 个统计卡片本地短路隐藏+文案（§6.4/§6.5） |
+| 7 | **`src/offline/outbox` 写入与失败状态机** | A / M | 离线新增单事务（`MIN-1` 分配临时 `transaction_id` 与临时 `tag_index_id`、本地 `transaction_time` 生成、临时行/notes/tag_index 写入、`max_issued_seq+1` 同事务分配 seq、写 `outbox` 行含 `client_session_id`/`payload_hash`/`req_time_sec`/`payload` Unix 秒与 `pictureIds:[]`）；PUSH `pending` 状态流转；D23 重试（新 `seq` 沿用 `local_id`、旧行 `abandoned`）与放弃（删临时行）状态机；“含未确认/失败草稿”余额提示 |
+| 8 | **`src/offline/sync` S3 客户端与同步协议引擎** | A / L | S3 客户端（PUT/GET/LIST/DELETE、SigV4、**所有 LIST 全分页封装**）；每轮 GET `manifest` 核对 `epoch`（`If-None-Match` 支持）与 epoch re-bootstrap（§8.4.2 情形 C）；首启拉同源 bootstrap 建库（游标只从信封读取）；PUSH outbox（12 位零填充 key、epoch 信封）；PULL acks（数值 seq 排序、入口幂等短路、`pending_confirm` 管理、分支 A/B 单事务 re-key）；PULL changes（`start-after` 增量 LIST、`batchSeq` 筛选排序、条件①②与 `isPendingRef`、事务外取齐批次信封、单事务合并补应用与删 deferred、游标推进）；PUSH `confirm`（仅在有 `pending_confirm` 时发、PUT 成功后同事务清零）；§8.4.2 情形 A/B 灾难恢复与恢复任务 UI |
+| 9 | **`android-app/` Capacitor 工程、构建与签名** | B / M | `capacitor.config.ts`（不设 `server.url`、SW 禁、`allowMixedContent:false`）、`cap add android`、`build-assets.sh`（含 `server_settings.js` 兜底）、自签 keystore（仓库外保管+异地备份）、`assembleRelease` 与 sideload 安装验证（§6.2/§6.3） |
+| 10 | **`sync-daemon/` daemon 核心** | C / L | Go 工程与配置（Keychain/600 权限）；入口非阻塞 `flock` 与持锁主循环；自有 `state.db`（WAL）含 `replay_ledger`/`in_flight`（含 `known_server_id`）/`pending_batch`/`snapshot_row_hash`/`daemon_meta` 与两表互斥事务迁移；Backup 快照读取与 `user` 白名单；保序串行 POST 回放（`X-Timezone-Offset` 头、60s 超时、预检 `MODIFY_BALANCE` 时间约束）与 D20 结果三分；`known_server_id` 已知 ID 自动补账 + D14 统一快照读回组装完整 `ack_body` 与 `row_ids`；账本驱动 ack 发/补发（D15）；`device_state` 先写后删 outbox（D18）；`confirm/` 处理顺序（`confirmed=true` 提交 → 删 `acks` → `ignoredSeqs` 删残留 outbox → 删 `confirm`）；`pending_batch` 事务性发件箱 + `batchSeq` 高水位与 `snapshot_row_hash` 同事务推进 + `daemon_state.json` + `origin:"replay"`/`origin:"hold"` 打标（D19/D21）；§9.2.1 `unknown` 只读快照查证（宽窗口 + 特征展示 + `candidate_json` 缓存）与人工指令 A/B1/B2 执行；每日 `state.db` 备份私有桶与 `state_db_restored_from_backup` 恢复保护（§8.4.3/§9.2.1） |
+| 11 | **配置二维码 + daemon 本地核查状态页 + 手机同步状态简版页** | C / S-M | daemon 生成导入二维码（桶/endpoint/AK/SK/deviceId/uid，不落 git 不打印到公开日志）；`127.0.0.1` 本地状态页/CLI（展示 `unknown` 与候选明细、提交指令经持锁主循环执行）；手机同步状态页展示 outbox 计数（pending/pushed 核查中/failed 可重试放弃）、`unknown` 提示、同步页“从云端恢复的待同步任务”与 `epoch` 重置待核对列表及两个处理按钮（§8.4.2/§10） |
+| 12 | **单测 + 双端集成对拍 + §5 P1 全量验收 + 文档/隐私审查** | 汇合 / M | §14 单测与故障注入矩阵全过、N 轮后逐表 diff 为零与 Σ 对拍、§5 全部验收勾完；`git status` 与 `.git/info/exclude` 复查无数据/密钥/keystore/`state.db` 泄漏；决定 `plans/` 是否提交公开 fork |
 
-依赖：1 → 2 → 3 →（4 → 5 → 6 → 7 → 8）→ 9 → 10 → 11 → 12；4-7 与 9 可并行。
+依赖关系：任务 **1 → 2 → 3** 串行前置；3 完成后 **轨道 A（4 → 5 → 6/7 可并行 → 8，6 与 7 依赖 4/5 的接口契约）**、**轨道 B（9）**、**轨道 C（10 → 11 的 daemon 部分，手机侧 UI 与 6/8 对接）** 并行推进；任务 **8、10** 完成后进入 **11 联调整合 → 12 全量验收**（12 必须 1–11 全部就绪）。
 
 ---
 
-## 附录 A：关键代码证据（行号按 6f694f26 校正）
+## 附录 A：关键代码证据（行号按 `6f694f26` 校正；当前 HEAD 业务代码与 `6f694f26` 完全一致）
 
 | 事实 | 证据 |
 |---|---|
 | 服务端强制重分配 ID/时间戳 | `pkg/services/transactions.go:599-608` |
-| 创建请求无 id、有 clientSessionId | `pkg/models/transaction.go:165-181` |
+| 创建请求无 id、有 `clientSessionId`/`utcOffset`/`time` | `pkg/models/transaction.go:165-181` |
 | UUID 位布局 32+4+8+19 | `pkg/uuid/internal_generator.go:64,132-138` |
-| 期初余额 = MODIFY_BALANCE 流水 | `pkg/services/accounts.go:259-295` |
-| 余额原子增量维护 | `pkg/services/transactions.go:2959-2981` |
-| MODIFY_BALANCE 约束 | `pkg/services/transactions.go:2737-2769` |
-| UNIQUE(uid, transaction_time) | `pkg/models/transaction.go:129,134` |
-| time = 秒×1000+序号 | `pkg/utils/datetimes.go:520-532` |
-| SQLite 连接串零 PRAGMA | `pkg/datastore/datastore_container.go:146-148` |
-| 无版本表，Sync2 演进 | `pkg/datastore/database.go:92-93`、`cmd/database.go:45-201` |
-| clientSessionId 去重（开关+内存+过期） | `pkg/api/transactions.go:1387-1429`、`pkg/settings/setting.go:1073`、`pkg/duplicatechecker/in_memory_duplicate_checker.go:42` |
-| API Token 全权限 | `pkg/services/tokens.go:132-158,490-529`、`pkg/middlewares/token_restriction.go:11-32` |
-| 图片接口禁 API Token | `pkg/middlewares/authorization.go:28-30,168-172` |
-| S3 实现 SigV4/HeadBucket 副作用 | `pkg/storage/s3_storage.go:11-16,34,60-98` |
-| 唯一 axios 出口 | `src/lib/services.ts:1,320-1055` |
-| 鉴权清态+reload / 刷新阻塞队列 | `src/lib/services.ts:285-318（清态300-315）,394-425` |
-| 交易列表无缓存短路/分页 | `src/stores/transaction.ts:1002-1100,1060,1102-1183` |
-| 账户/分类缓存短路 | `src/stores/account.ts:910-914`、`src/stores/transactionCategory.ts:215-219` |
-| 概览服务端聚合 | `src/lib/services.ts:589-690` |
-| 前端拿不到 balanceTime | `src/models/account.ts:605,744-764` |
-| SW 不缓存 /api；precache 排除 html/js/css | `src/sw.ts`、`vite.config.ts:297-361（PWA）,343-355（globIgnores）` |
-| 移动端 SW 注册 | `src/MobileApp.vue:68-71`；启动刷新 `:234-267` |
-| 插入冲突 → 同秒内 `最新 + 1` 重试 | `pkg/services/transactions.go:2787-2829` |
-| 同秒写满 → `ErrTooMuchTransactionInOneSecond` | `pkg/services/transactions.go:2815-2816` |
-| 转账第二腿 = 主腿 + 1，跨秒报错 | `pkg/services/transactions.go:2831-2836` |
-| 标签索引用主腿时间 | `pkg/services/transactions.go:2855` |
-| 账户余额变化 bump `updated_unix_time` | `pkg/services/transactions.go:2964` + 调用点 `:2889/2902/2915/2928/2941`、`:1294-1477`、`:2037-2085`、`:1912/1925` |
-| 去重命中返回已存在交易 | `pkg/api/transactions.go:1390-1415` |
-| 服务端创建时新生成 tag index ID | `pkg/services/transactions.go:592-593,610-622` |
-| 服务端写 Created/UpdatedUnixTime | `pkg/services/transactions.go:607-608` |
-| 列表 API 支持 `max_time`/`min_time` 范围查询 | `pkg/models/transaction.go:240-241,254-255` |
-| 概览 7 类聚合接口 | `src/stores/overview.ts:71,385,433,500,550,634,744,815` |
-| **软删只更新 `deleted`/`deleted_unix_time`（全仓 0 例外）** | `pkg/services/transactions.go:1995,2004,2014,2021,2028,1127,1191,1233`；`pkg/services/accounts.go:584,776,865`；`pkg/services/transaction_categories.go:406,440`；`pkg/services/transaction_tags.go:421,455`；`pkg/services/transaction_tag_groups.go:176,210`；`pkg/services/transaction_templates.go:251,277` |
-| `DeletedUnixTime` 无 xorm 索引 | `pkg/models/transaction.go:148` |
-| tag index 仅改时间时不 bump `updated_unix_time` | `pkg/services/transactions.go:1218` |
-| 创建返回体无 `relatedId` / `TagIndexId` / `Notes`；`Time` 为秒、`TimeSequenceId` 为 `transaction_time` | `pkg/models/transaction.go:683-699` |
-| 去重命中分支不补 `Notes`（正常创建分支补） | `pkg/api/transactions.go:1402` vs `:1431` |
-| `req.Time`（Unix 秒）→ `transaction_time = 秒 × 1000` | `pkg/api/transactions.go:3517` |
-| 第二腿不生成 tag index / notes / picture | `pkg/services/transactions.go:2229-2249`（构造）、`:610-621,2851-2857,2866-2878`（子表只绑主腿） |
-| `transaction_notes` 主键 = `TransactionId` | `pkg/models/transaction_notes.go:9` |
-| 去重检查/写入缓存方法本身无 mutex（仅 GetOrSet 有锁），且 API 为“查→建账→写缓存”三步非原子 | `pkg/duplicatechecker/in_memory_duplicate_checker.go:30-43,51-64`；`pkg/api/transactions.go:1388,1420,1429` |
-| 同秒顺延精确边界：仅 `sameSecondLatest == +998` 报 `ErrTooMuch`；主腿可落 `+998`、第二腿落 `+999` 同秒；`+999` 已占则主腿跳下一秒 `+1000`，二次插入再撞报 DB 错 | `pkg/services/transactions.go:2803-2824,2831-2836` |
-| 账户自身软删同样不 bump `updated_unix_time` | `pkg/services/accounts.go:756,845`（`.Cols("balance","deleted","deleted_unix_time")`） |
-| 硬删只发生在**非镜像表**（2FA / 外部认证 / token / 云设置），镜像表无硬删 | `pkg/services/twofactor_authorizations.go:144,217,243`；`pkg/services/user_external_auths.go:113`；`pkg/services/tokens.go:280,301,336,348,360,372`；`pkg/services/user_app_cloud_settings.go:95` |
-| 参考项目 | `/Users/yohan/Dev/opengym/docs/ARCHITECTURE.md:88-110` |
+| 期初余额 = `MODIFY_BALANCE` 流水（`Amount == RelatedAccountAmount`） | `pkg/services/accounts.go:279-294`（`:283,287-289`） |
+| 非期初 `MODIFY_BALANCE` 差额计算：`RelatedAccountAmount = Amount - 当前balance` | `pkg/services/transactions.go:2747-2754` |
+| **普通交易不能早于账户既有 `MODIFY_BALANCE`（转账含目标账户）** | `pkg/services/transactions.go:2755-2769`（`:2759` 含 `(account_id=? OR account_id=?)`，`:2761` `transaction_time>=?`，`:2768` 返回错误）；错误定义 HTTP 400 见 `pkg/errs/transaction.go:35` |
+| 账户余额增量维护（`:2890` `MODIFY_BALANCE` 加 `RelatedAccountAmount`，`:2903/2916/2929/2942` 加减 `Amount`/`RelatedAccountAmount`） | `pkg/services/transactions.go:2887-2954,2959-2981` |
+| **服务端从流水 Σ 余额口径：每行只计入自身 `AccountId`；`MODIFY_BALANCE` 加 `RelatedAccountAmount`，`TRANSFER_IN` 加 `Amount`** | `pkg/services/transactions.go:145-155,240-250`；删除时反向回滚 `:2035-2085` |
+| 转账第二腿行字段：`Type=TRANSFER_IN(5)`、`AccountId=原RelatedAccountId`、`Amount=原RelatedAccountAmount`、`RelatedAccountAmount=原Amount`、`RelatedId=原TransactionId` | `pkg/services/transactions.go:2215-2252`（`:2220,2230,2233,2237-2241`）；DB 常量 `pkg/models/transaction.go:59-64` |
+| `TransactionInfoResponse` 无 `relatedId`/`TagIndexId`；`Time` 秒、`TimeSequenceId` 序列值；`TRANSFER_IN` 翻转 source/destination | `pkg/models/transaction.go:429-451`（struct 无 relatedId），`:657-699`（`:651` `ToTransactionType`、`:663-672` 映射、`:685,688` `TimeSequenceId`/`Time`）；`TransactionDbType.ToTransactionType` `:85-99` |
+| 前端 `Transaction` 同时含 `timeSequenceId`（string）与 `time`（number），`Transaction.of` 从 `timeSequenceId`/`time` 赋值，`toCreateRequest.time` 为秒 | `src/models/transaction.ts:15-22,47-51,235-252`（`:239` `time: this.time`），`:324-342`（`:327` `timeSequenceId`、`:330` `time`、`:360` `if (transactionResponse.pictures)`） |
+| `UNIQUE(uid, transaction_time)`；`transaction_id` PK | `pkg/models/transaction.go:128-134`（本地只去掉 UNIQUE 时间索引保留 `transaction_id` PK） |
+| 10 张镜像表 PK 字段与列名（`user.uid`/`account.account_id`/`transaction.transaction_id`/`category.category_id`/`tag.tag_id`/`tag_group.tag_group_id`/`tag_index.tag_index_id`/`template.template_id`/`notes.transaction_id`/`picture_info.picture_id`） | `pkg/models/user.go:91`、`account.go:77`、`transaction.go:128`、`transaction_category.go:20`、`transaction_tag.go:5`、`transaction_tag_group.go:5`、`transaction_tag_index.go:5`、`transaction_template.go:43`、`transaction_notes.go:9`、`transaction_picture_info.go:15` |
+| `time` 秒与 `transaction_time` 序列换算 | `pkg/utils/datetimes.go:520-532` |
+| SQLite 连接串零 PRAGMA（非 WAL）与默认 SnakeMapper（未 SetMapper） | `pkg/datastore/datastore_container.go:96,146-148` |
+| 无版本表，`Sync2` 演进 | `pkg/datastore/database.go:92-93`、`cmd/database.go:45-201` |
+| clientSessionId 去重：开关 `duplicate_submissions_interval > 0`、默认 300s、go-cache 内存、`Get`/`Set` 无 mutex、API 查→建账→写缓存顺序 | `pkg/settings/setting.go:1071-1080`、`conf/ezbookkeeping.ini:497`、`pkg/duplicatechecker/in_memory_duplicate_checker.go:23,30-43,42`、`pkg/api/transactions.go:1387-1429`（`:1388` Get、`:1420` Create、`:1429` Set） |
+| 去重命中分支不补 `Notes`（正常创建分支 `:1431` 补） | `pkg/api/transactions.go:1402` vs `:1431` |
+| `CreateTransaction` 包在 `DoTransaction`，`fn` 报错 `Rollback`、`Commit` 在最后 | `pkg/services/transactions.go:644-646`、`pkg/datastore/database.go:59-66` |
+| 错误响应按 `HttpStatusCode` 输出 JSON；业务拒绝 400，`ErrOperationFailed`/`ErrDatabaseOperationFailed` 为 500 | `pkg/utils/api.go:59-69`（`:68`）、`pkg/errs/transaction.go:14,24,35`（400）、`pkg/errs/global.go:11`、`pkg/errs/database.go:12`（500） |
+| 创建接口强校验时区头：`X-Timezone-Name` 优先、否则 `X-Timezone-Offset`（分钟，`Atoi` 失败报错） | `pkg/api/transactions.go:1287-1291`、`pkg/core/context_web.go:28,31,221-239,258-274`；前端 axios 发送这两个头 `src/lib/services.ts:258,266` |
+| 创建交易路由 `POST /api/v1/transactions/add.json` | `cmd/webserver.go:323`（`apiV1Route := apiRoute.Group("/v1")`）、`:404`；前端调用 `src/lib/services.ts:698-699`（`v1/transactions/add.json`） |
+| 插入冲突→`sameSecondLatest+1` 重试一次；`sameSecondLatest == max-1`(`+998`) 报 `ErrTooMuch`；`:2807` 查槽不过滤 `deleted`（软删占槽） | `pkg/services/transactions.go:2803-2824`（`:2804-2807,2815-2816,2819-2824`）、`pkg/utils/datetimes.go:525-526` |
+| 第二腿 = 主腿 + 1、跨秒分支（正常路径不可达）、第二腿插入无重试直接报错 | `pkg/services/transactions.go:2831-2847`（`:2832,2834,2838-2845`） |
+| 标签索引/备注/图片子表只挂主腿，标签时间取主腿最终时间 | `pkg/services/transactions.go:610-621,2851-2884`；第二腿不生成子表（`:2215-2252`） |
+| 软删不 bump `updated_unix_time`（交易/子表 `.Cols("deleted","deleted_unix_time")`；账户软删额外清零 `balance`） | `pkg/services/transactions.go:1995,2004,2014,2021,2028,1127,1191,1233`；`pkg/services/accounts.go:564,756,845`（`.Cols("balance","deleted","deleted_unix_time")`）；分类/标签/标签组/模板 `transaction_categories.go:406,440`、`transaction_tags.go:421,455`、`transaction_tag_groups.go:176,210`、`transaction_templates.go:251,277` |
+| 镜像表无业务硬删（硬删只在 2FA/外部认证/token/云设置） | `pkg/services/twofactor_authorizations.go:144,217,243`、`user_external_auths.go:113`、`tokens.go:280,301,336,348,360,372`、`user_app_cloud_settings.go:95`（全仓 `\.Delete\(` 检索） |
+| 标签索引仅改时间时不 bump `updated_unix_time`；`DeletedUnixTime` 无索引 | `pkg/services/transactions.go:1218`；`pkg/models/transaction.go:148` |
+| 账户创建时间校验受 `TransactionEditScope` 限制（默认 `ALL`） | `pkg/api/transactions.go:1363-1367`、`pkg/models/user.go:233-287`、`pkg/api/users.go:93` |
+| 列表 API `noDuplicated=true`、`TRANSFER_IN` 翻转主腿视角、`max_time`/`min_time` 为闭区间序列值、`count` 上限 50 | `pkg/api/transactions.go:186`、`pkg/services/transactions.go:3073-3081,3113-3131`、`pkg/api/transactions.go:3413-3415`、`pkg/models/transaction.go:240-257` |
+| 模板标签存行内 `tag_ids` 逗号字符串；模板 `type` 为 API `TransactionType`；模板 VO 结构 | `pkg/models/transaction_template.go:43-65`（`:46` `TemplateType`、`:48` `Type TransactionType`、`:58` `TagIds`）、`:159-173,413-441`；前端消费 `src/models/transaction_template.ts:123-157`、`src/stores/transactionTemplate.ts:90-124` |
+| `user` 表含 `Password`/`Salt`/`LastLoginUnixTime`；profile 映射 | `pkg/models/user.go:91-128`（`:95-96` Password/Salt、`:127` LastLogin）、`:226-230,290-335` |
+| `account.extend` 为 JSON BLOB、`transaction_notes.content` 为 `[]byte` MEDIUMBLOB | `pkg/models/account.go:91,261-268`（`json.Marshal`/`Unmarshal`）、`pkg/models/transaction_notes.go:10` |
+| 两个 BLOB 之外镜像列均为标量（无其他 `[]byte` 列） | 10 模型文件检索 `BLOB`/`[]byte` 仅命中上述两列 |
+| API Token 全权限（scope 只对 NORMAL 生效） | `pkg/services/tokens.go:132-158,490-529`、`pkg/middlewares/token_restriction.go:11-32` |
+| 图片接口禁 API Token（`allowedAPIToken=false`） | `pkg/middlewares/authorization.go:28-30,147,168-172` |
+| S3 实现 SigV4/HeadBucket/CreateBucket 副作用 | `pkg/storage/s3_storage.go:11-16,34,60-98` |
+| 唯一 axios 出口与 `ApiResponsePromise<T> = Promise<AxiosResponse<ApiResponse<T>>>` | `src/lib/services.ts:243`、`:568-579`（列表/月度 URL 固定带 `trim_account=true&trim_category=true&trim_tag=true`）、`:691-696`（`getTransaction` 同样 trim_* 且带 `with_notes`）、`:698-699`（`addTransaction`）、`:888`（`getAllTransactionTemplates`） |
+| 鉴权错误码清态 + `location.reload()`；刷新阻塞队列 | `src/lib/services.ts:285-318`（清态 `:300-315`），`:245-246,268-278,394-425` |
+| 前端 `toCreateRequest` 入参单位与 `addTransaction` 返回消费 | `src/models/transaction.ts:235-253`；`src/stores/transaction.ts:1276-1317`（`:1282-1294` 需 `data.success && data.result` 并 `Transaction.of(data.result)`，`:1297` 读 `sourceAccountId`） |
+| 列表 JS 入参为 camelCase（`maxTime`/`minTime` 序列值/`categoryIds`/`accountIds` 逗号字符串）与分页游标透传 | `src/models/transaction.ts:632-661,807-816`、`src/stores/transaction.ts:1012-1027,1048-1061,1104-1115`（`:1014` `minTime*1000`，`:1060` 透传 `nextTimeSequenceId`）；`getTransaction` 调用 `src/stores/transaction.ts:1231-1244` |
+| `ListPage` / 对账单按 `transaction.editable` 控制编辑/删除入口显示 | `src/views/mobile/transactions/ListPage.vue:311,315`、`src/views/mobile/accounts/ReconciliationStatementPage.vue:250,253` |
+| 详情/编辑页 `EditPage` 加载账户/分类/标签/标签组/模板与 `getTransaction` | `src/views/mobile/transactions/EditPage.vue:980-995`；`src/stores/transactionTag.ts:349-377`（先 `getAllTransactionTagGroups` 后 `getAllTransactionTags`）、`src/stores/transactionTemplate.ts:216` |
+| 概览服务端聚合 7 接口调用点 | `src/stores/overview.ts:71,385,433,500,550,634,744,815` |
+| 前端拿不到 `balanceTime` | `src/models/account.ts:605,744-764` |
+| 移动端 SW 注册配置与启动 token 刷新/本地缓存更新 | `src/MobileApp.vue:68-71`（SW 配置）、`:234-267`（`refreshTokenAndRevokeOldToken` 与初始化）；`src/lib/cache.ts:301-329`（缓存过期更新已有 SW controller 判断，无 SW 安全跳过） |
+| 首页 `HomePage.init()` `Promise.all` 含账户/分类/模板加载，失败 `showToast` | `src/views/mobile/HomePage.vue:155-180`（`:161-164` 含 `loadAllNormalTemplates`，`:174-179` `.catch` 中 `if (!error.processed) showToast(...)`） |
+| 自定义图标挂载即触发 `loadAllCustomIcons`（无 `.catch`），URL 直连 `<img>` 无回退 | `src/components/base/ItemIconBase.ts:158-162`、`:34-40`；`src/stores/userCustomIcon.ts:54-113`（`:64` `getAllUserCustomIcons`、`:106-111` reject）、`:242-258`；`src/components/mobile/ItemIcon.vue:2-6`（`v-if="customIconUrl"` `<img>`，`v-else-if="!customIconUrl"` `f7-icon`） |
+| 附件图片 `getTransactionPictureUrl` 直接返回 `originalUrl`（`<img>` 不经 axios）；`services.ts` 只有上传/清理图片接口 | `src/stores/transaction.ts:1903-1909`、`src/models/transaction.ts:360`；`src/lib/services.ts:812,820` |
+| 汇率自动更新为静默模式（不弹错） | `src/stores/exchangeRates.ts:173-176`（`silent: true`） |
+| 本地登录判定与解锁逻辑（`isUserLogined` 查 localStorage token） | `src/lib/userstate.ts:41-55` |
+| 参考项目（opengym 架构文档） | `/Users/yohan/Dev/opengym/docs/ARCHITECTURE.md:88-110` |
+
+
+
+
+
+
+
+
+
