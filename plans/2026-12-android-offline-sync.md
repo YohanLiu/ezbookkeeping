@@ -7,6 +7,8 @@
 
 ## v1 → v2 变更记录
 
+> 审核文件归档说明：以下各版变更记录中引用的 `reviews/2026-12-android-offline-sync-review[-vN].md` 分散审核文件，已全部**全文无损合并**进单一总档案 [reviews/2026-12-android-offline-sync-reviews.md](./reviews/2026-12-android-offline-sync-reviews.md)（顶部索引含原文件名、被审设计版本与跳转锚点；也可在总档案中直接搜索原文件名定位）。此处保留历史变更记录原文不改。
+
 依据审核意见 `reviews/2026-12-android-offline-sync-review.md`（2026-12-28）修订，并对审核本身做了两处修正：
 
 | # | 变更 | 来源 |
