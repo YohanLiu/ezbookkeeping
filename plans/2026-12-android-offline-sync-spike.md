@@ -76,3 +76,5 @@
   4. `1e4e4eb4`：兼容未建 `transaction_notes` 表（备注功能未启用/旧 schema）的生产库快照读取，修复导出 bootstrap 失败。
 - **UI 样式**：`5c5e7479`覆盖 Framework7 全局 `button{width:100%}` 对悬浮球与关闭按钮的撑宽。
 - **回退上线与正式部署**：`23cbbb3c` 回退逻辑已上线本机 daemon；正式环境使用前缀 `ebk-sync/v1`、macOS LaunchAgent（label `com.yohan.ebk-sync-daemon`）`--loop` 常驻自启运行。完整从零部署步骤、CORS 配置与故障排查见 `README.android.md` 与 `docs/android-offline-deployment.md`。
+
+  - 追加补充（列表/详情 ID 精度）：`SELECT t.*` 未对 `transaction_id`/`category_id`/`account_id` 做 `CAST AS TEXT` 时，原生桥把 >2^53 的 63 位 ID 作为 float64 舍入，导致列表账户/分类挂载失败（金额与月合计不显示）且详情按错误 ID 报「Transaction not found」。修复为显式 `t` 前缀全列投影并对 `id` 列 `CAST AS TEXT`（`recoverInstall` 一处读回同步加 CAST），单测补了非 float64 精确值的 `...1857` ID 往返用例。

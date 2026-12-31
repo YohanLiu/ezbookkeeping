@@ -425,6 +425,7 @@ adb -s <手机序列号> push ~/.config/ebk-sync/phone-config.json /sdcard/Downl
 | `adb devices` 只看到 `emulator-5554` | 当前挂着的是电脑上的模拟器（如应用宝模拟器），真机 USB 没授权/没识别 | 检查数据线、手机上重新点「允许 USB 调试」；脚本中用 `ANDROID_SERIAL` 明确指定真机序列号，避免误装模拟器 |
 | 手机上「本地同步」面板显示 `manifest: Failed to fetch` 红字 | 飞行模式/断网时后台自动同步尝试访问桶失败留下的 `lastError` | 恢复网络后在面板点「立即同步一轮」，成功一轮后红字自动清除（不是弹窗，也不影响本地离线使用） |
 | Online Backup 在极端并发写下超时 | 默认 3 秒锁等待上限内抢不到读锁 | **已内置增强**（`23cbbb3c`）：daemon 快照遇 Online Backup 失败会自动回退一次 `VACUUM INTO`，日志会打印 fallback 提示 |
+| 列表金额不显示、标题显示成「支出」、点详情报 `Transaction not found: <大数尾号00>` | `SELECT t.*` 未给 ID 列加 `CAST AS TEXT`，63 位 ID（>2^53）被原生桥 float64 舍入，导致与账户/分类表键不匹配、详情按错 ID 查库 | **已修复**：列表/月/详情查询改为对 `kind===id` 列统一 `CAST(... AS TEXT)`，并补了非 float64 精确值 ID 回归测试。重新打 APK 覆盖安装即可（数据保留） |
 
 ---
 

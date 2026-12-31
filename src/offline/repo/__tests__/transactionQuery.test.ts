@@ -348,3 +348,31 @@ describe('A10 transactionVo & transactionQuery', () => {
         expect(Transaction.of(detail!).notes).toBe('旅行备注');
     });
 });
+
+
+describe('63-bit ID CAST AS TEXT precision guard (native bridge regression)', () => {
+    it('returns exact IDs beyond 2^53 even when INTEGER arrives as float64 number and detail lookup succeeds', async () => {
+        const db = await createTestDriverWithSchema();
+        try {
+            // ...1857 is NOT representable as an IEEE-754 float64 (rounds to ...1856).
+            const bigTx = '3862559306972921857';
+            const bigAccount = '3861054953741090817';
+            const bigCategory = '3861054316206882835';
+            await insertTx(db, { txId: bigTx, accountId: bigAccount, categoryId: bigCategory, amount: 1800, time: 1767198600000 });
+
+            const page = await queryTransactionsPage(db, { count: 20 });
+            expect(page.items).toHaveLength(1);
+            expect(page.items[0]!.id).toBe(bigTx);
+            expect(page.items[0]!.sourceAccountId).toBe(bigAccount);
+            expect(page.items[0]!.categoryId).toBe(bigCategory);
+            expect(page.items[0]!.sourceAmount).toBe(1800);
+
+            const detail = await getTransactionVODetail(db, bigTx);
+            expect(detail).not.toBeNull();
+            expect(detail!.id).toBe(bigTx);
+            expect(detail!.sourceAmount).toBe(1800);
+        } finally {
+            await db.close?.();
+        }
+    });
+});

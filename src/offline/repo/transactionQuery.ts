@@ -11,10 +11,22 @@
  */
 
 import type { SqliteDriver, SqlValue } from '../db/driver.ts';
+import { getTableSpec } from '../db/columns.ts';
 import type { TransactionInfoResponse } from '@/models/transaction.ts';
 import type { TransactionPictureInfoBasicResponse } from '@/models/transaction_picture_info.ts';
 import type { RawTransactionRow } from './transactionVo.ts';
 import { toTransactionInfoVOs } from './transactionVo.ts';
+
+// Native Capacitor SQLite returns INTEGER columns as JS numbers, which silently rounds
+// 63-bit IDs (transaction_id, category_id, account_id, ...) beyond 2^53. Always CAST id
+// columns to TEXT so IDs stay exact decimal strings across the bridge.
+const TRANSACTION_T_PROJECTION_SQL = getTableSpec('transaction')
+    .columns.map((col) => {
+        const q = 't."' + col.name + '"';
+        return col.kind === 'id' ? 'CAST(' + q + ' AS TEXT) AS "' + col.name + '"' : q + ' AS "' + col.name + '"';
+    })
+    .join(', ');
+const SELECT_FROM_TRANSACTION_T_SQL = 'SELECT ' + TRANSACTION_T_PROJECTION_SQL + ' FROM "transaction" t';
 
 /** camelCase request accepted by `queryTransactionsPage` (lenient on string/number numeric inputs). */
 export interface QueryTransactionsPageRequest {
@@ -299,7 +311,7 @@ export async function queryTransactionsPage(
     const offset = useOffset ? (page - 1) * count : 0;
 
     const rows = await driver.query<RawTransactionRow>(
-        `SELECT t.* FROM "transaction" t
+        `${SELECT_FROM_TRANSACTION_T_SQL}
          WHERE ${where}
          ORDER BY t."transaction_time" DESC, t."transaction_id" DESC
          LIMIT ? OFFSET ?`,
@@ -348,7 +360,7 @@ export async function queryTransactionsByMonth(
         AND CAST(strftime('%m', ${localExpr}, 'unixepoch') AS INTEGER) = ?`;
 
     const rows = await driver.query<RawTransactionRow>(
-        `SELECT t.* FROM "transaction" t
+        `${SELECT_FROM_TRANSACTION_T_SQL}
          WHERE ${monthWhere}
          ORDER BY t."transaction_time" DESC, t."transaction_id" DESC`,
         [...params, year, month]
@@ -374,7 +386,7 @@ export async function getTransactionVODetail(
     }
 
     let rows = await driver.query<RawTransactionRow>(
-        `SELECT t.* FROM "transaction" t WHERE t."transaction_id" = ? AND t."deleted" = 0`,
+        `${SELECT_FROM_TRANSACTION_T_SQL} WHERE t."transaction_id" = ? AND t."deleted" = 0`,
         [normalizedId]
     );
     let row = rows[0];
@@ -388,7 +400,7 @@ export async function getTransactionVODetail(
             return null;
         }
         rows = await driver.query<RawTransactionRow>(
-            `SELECT t.* FROM "transaction" t WHERE t."transaction_id" = ? AND t."deleted" = 0`,
+            `${SELECT_FROM_TRANSACTION_T_SQL} WHERE t."transaction_id" = ? AND t."deleted" = 0`,
             [String(rawRelated)]
         );
         row = rows[0];

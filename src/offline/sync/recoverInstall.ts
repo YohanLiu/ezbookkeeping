@@ -186,7 +186,7 @@ export async function bindExistingServerTransaction(
         }
 
         const serverRows = await tx.query<Record<string, unknown>>(
-            'SELECT "transaction_id", "transaction_time" FROM "transaction" WHERE "transaction_id" = ?',
+            'SELECT CAST("transaction_id" AS TEXT) AS "transaction_id", "transaction_time" FROM "transaction" WHERE "transaction_id" = ?',
             [serverId]
         );
         const serverRow = serverRows[0];
