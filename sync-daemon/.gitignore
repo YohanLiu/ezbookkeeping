@@ -5,4 +5,4 @@ state.db*
 config.yaml
 inbox/
 *-rebuild-*
-sync-daemon
+/sync-daemon
