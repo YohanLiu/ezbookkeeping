@@ -30,6 +30,41 @@ const OFFLINE_CAPACITOR_PACKAGES = [
     '@capacitor-community/secure-storage'
 ];
 
+// Non-offline web builds stub out the native Capacitor bridge module BEFORE module resolution:
+// runtime.ts dynamically imports './platform/capacitor.ts', and Rolldown/Vite resolves dynamic
+// imports before `if (false)` dead-code elimination — without this pre-plugin the normal web build
+// would try to bundle `@capacitor/*` (which intentionally live only in android-app/node_modules).
+function offlineCapacitorBridgeStubPlugin(): Plugin {
+    const bridgePath = resolve(SRC_DIR, 'offline/platform/capacitor.ts');
+    const virtualId = '\0ebk-disabled-native-platform';
+    return {
+        name: 'ebk-disabled-native-platform',
+        enforce: 'pre',
+        resolveId(source: string, importer?: string) {
+            if (!source.includes('platform/capacitor')) {
+                return null;
+            }
+            const candidate = source.startsWith('.') && importer
+                ? resolve(dirname(importer.split('?')[0] || ''), source)
+                : resolve(source);
+            if (candidate === bridgePath || candidate === bridgePath.slice(0, -3)) {
+                return virtualId;
+            }
+            return null;
+        },
+        load(id: string) {
+            if (id !== virtualId) {
+                return null;
+            }
+            return [
+                `export const DEFAULT_OFFLINE_DB_NAME = 'ebk_offline';`,
+                `export async function createCapacitorSqliteDriver() { throw new Error('Capacitor bridge unavailable in non-offline web build'); }`,
+                `export async function createCapacitorPlatform() { throw new Error('Capacitor bridge unavailable in non-offline web build'); }`
+            ].join('\n');
+        }
+    };
+}
+
 interface ThirdPartyDependenciesBuildOptions {
     outDir: string;
     reportFile: string;
@@ -275,6 +310,7 @@ export default defineConfig(environment => {
             __EBK_OFFLINE__: JSON.stringify(isOfflineBuild)
         },
         plugins: [
+            ...(!isOfflineBuild ? [offlineCapacitorBridgeStubPlugin()] : []),
             vue({
                 template: {
                     compilerOptions: {
