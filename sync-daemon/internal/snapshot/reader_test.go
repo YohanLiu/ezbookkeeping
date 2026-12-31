@@ -441,10 +441,13 @@ func TestProbeSchemaCriticalAndUnknownColumns(t *testing.T) {
 	})
 
 	t.Run("missing_entire_table_reports_all_its_critical_cols", func(t *testing.T) {
+		// Use non-optional core table transaction_tag: absent optional feature tables
+		// (transaction_notes / transaction_picture_info) are intentionally tolerated.
 		db := c06OpenTempSQLite(t)
+		const omitTable = TableTransactionTag
 		for _, name := range TableNames {
-			if name == TableTransactionNotes {
-				continue // omit transaction_notes entirely
+			if name == omitTable {
+				continue
 			}
 			spec, _ := GetTableSpec(name)
 			c06ExecSQL(t, db, CreateTableDDL(spec))
@@ -454,12 +457,12 @@ func TestProbeSchemaCriticalAndUnknownColumns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ProbeSchema: %v", err)
 		}
-		specNotes, _ := GetTableSpec(TableTransactionNotes)
+		specNotes, _ := GetTableSpec(omitTable)
 		if len(missing) != len(specNotes.CriticalCols) {
-			t.Fatalf("missing = %v, want %d entries for all CriticalCols of transaction_notes", missing, len(specNotes.CriticalCols))
+			t.Fatalf("missing = %v, want %d entries for all CriticalCols of %s", missing, len(specNotes.CriticalCols), omitTable)
 		}
 		for _, col := range specNotes.CriticalCols {
-			want := TableTransactionNotes + "." + col
+			want := omitTable + "." + col
 			if !c06ContainsStr(missing, want) {
 				t.Errorf("missing = %v, want entry %q", missing, want)
 			}
@@ -988,4 +991,41 @@ func BenchmarkBuildAckBatch(b *testing.B) {
 	msPerBatch := float64(elapsed.Nanoseconds()) / float64(b.N) / 1e6
 	b.ReportMetric(msPerBatch, "ms_per_1000_acks")
 	b.Logf("avg time to build %d acks: %.4f ms (target < 200ms, %d batches, index built once over %d txs)", batchSize, msPerBatch, b.N, totalTx)
+}
+
+func TestReaderOptionalFeatureTablesMissing(t *testing.T) {
+	db := c06OpenTempSQLite(t)
+	c06CreateAllTables(t, db, true)
+	c06ExecSQL(t, db, `DROP TABLE "transaction_notes"`)
+	c06ExecSQL(t, db, `DROP TABLE "transaction_picture_info"`)
+
+	snap, err := ReadSnapshotTables(context.Background(), db)
+	if err != nil {
+		t.Fatalf("ReadSnapshotTables with optional tables absent should succeed, got %v", err)
+	}
+	if snap[TableTransactionNotes] == nil || len(snap[TableTransactionNotes]) != 0 {
+		t.Fatalf("expected non-nil empty transaction_notes map, got %#v", snap[TableTransactionNotes])
+	}
+	if snap[TableTransactionPictureInfo] == nil || len(snap[TableTransactionPictureInfo]) != 0 {
+		t.Fatalf("expected non-nil empty transaction_picture_info map, got %#v", snap[TableTransactionPictureInfo])
+	}
+	if snap[TableTransaction] == nil {
+		t.Fatalf("expected transaction map present")
+	}
+
+	missing, _, err := ProbeSchema(context.Background(), db)
+	if err != nil {
+		t.Fatalf("ProbeSchema: %v", err)
+	}
+	for _, m := range missing {
+		if strings.HasPrefix(m, TableTransactionNotes+".") || strings.HasPrefix(m, TableTransactionPictureInfo+".") {
+			t.Fatalf("optional absent table reported missing critical column: %s", m)
+		}
+	}
+
+	// Required core table still strict when absent.
+	c06ExecSQL(t, db, `DROP TABLE "transaction_tag"`)
+	if _, err := ReadSnapshotTables(context.Background(), db); err == nil {
+		t.Fatalf("expected error when required core table transaction_tag is absent")
+	}
 }

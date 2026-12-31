@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // RowData and Snapshot are defined in encode.go (P04) — intentionally NOT redeclared here.
@@ -26,6 +27,11 @@ func ReadSnapshotTables(ctx context.Context, db *sql.DB) (Snapshot, error) {
 		return nil, errors.New("snapshot: ReadSnapshotTables nil db")
 	}
 
+	existingTables, err := existingTableNames(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+
 	snap := make(Snapshot, len(TableNames))
 	for _, table := range TableNames {
 		spec, ok := GetTableSpec(table)
@@ -42,6 +48,12 @@ func ReadSnapshotTables(ctx context.Context, db *sql.DB) (Snapshot, error) {
 		query := "SELECT " + SelectColumnsList(spec) +
 			" FROM " + QuoteIdentifier(spec.EffectivePhysicalName()) +
 			" ORDER BY " + QuoteIdentifier(spec.PKCol)
+
+		if !existingTables[spec.EffectivePhysicalName()] && isOptionalFeatureTable(table) {
+			// Optional feature tables (notes / transaction pictures) may not be created on
+			// instances where the feature is disabled or schema predates the table.
+			continue
+		}
 
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
@@ -173,6 +185,11 @@ func ProbeSchema(ctx context.Context, db *sql.DB) (missingCritical []string, unk
 			return missingCritical, unknownNewCols, fmt.Errorf("snapshot: close PRAGMA table_info(%q): %w", table, closeErr)
 		}
 
+		if len(actualOrder) == 0 && isOptionalFeatureTable(table) {
+			// Optional feature table absent on this instance: nothing critical missing.
+			continue
+		}
+
 		// Missing critical columns (all CriticalCols when table itself is absent -> actualSet is empty).
 		for _, col := range spec.CriticalCols {
 			if !actualSet[col] {
@@ -218,4 +235,33 @@ func c06CheckPKKindID(spec TableSpec) error {
 		}
 	}
 	return fmt.Errorf("snapshot: table %q PK column %q not found in Columns", spec.Name, spec.PKCol)
+}
+
+// isOptionalFeatureTable reports tables whose physical table may be absent on a
+// production database when the corresponding feature is disabled or the server
+// schema predates the table. Required core tables (user, account, transaction, etc.)
+// remain strict and error if missing.
+func isOptionalFeatureTable(table string) bool {
+	return table == TableTransactionNotes || table == TableTransactionPictureInfo
+}
+
+// existingTableNames returns the set of physical base table names present in SQLite.
+func existingTableNames(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type = 'table'")
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: list sqlite_master tables: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if scanErr := rows.Scan(&name); scanErr != nil {
+			return nil, fmt.Errorf("snapshot: scan sqlite_master table name: %w", scanErr)
+		}
+		out[strings.TrimSpace(name)] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("snapshot: iterate sqlite_master: %w", err)
+	}
+	return out, nil
 }
