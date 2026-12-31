@@ -1,6 +1,7 @@
 <template>
     <f7-app v-bind="f7params">
         <f7-view id="main-view" main url="/"></f7-view>
+        <OfflineRootOverlay v-if="offlineMode" />
     </f7-app>
 </template>
 
@@ -19,6 +20,10 @@ import { useEnvironmentsStore } from '@/stores/environment.ts';
 import { useUserStore } from '@/stores/user.ts';
 import { useTokensStore } from '@/stores/token.ts';
 import { useExchangeRatesStore } from '@/stores/exchangeRates.ts';
+import { useAccountsStore } from '@/stores/account.ts';
+import { useTransactionCategoriesStore } from '@/stores/transactionCategory.ts';
+import { useTransactionTagsStore } from '@/stores/transactionTag.ts';
+import { useUserCustomIconsStore } from '@/stores/userCustomIcon.ts';
 
 import { APPLICATION_LOGO_PATH } from '@/consts/asset.ts';
 import { ThemeType } from '@/core/theme.ts';
@@ -32,6 +37,11 @@ import { updateMapCacheExpiration, updateTransactionPictureCacheExpiration } fro
 import { setExpenseAndIncomeAmountColor } from '@/lib/ui/common.ts';
 import { isiOSHomeScreenMode, isModalShowing, setAppFontSize, useI18nUIComponents } from '@/lib/ui/mobile.ts';
 import logger from '@/lib/logger.ts';
+import { isOfflineMode } from '@/offline/env.ts';
+import { initOfflineRuntime } from '@/offline/runtime.ts';
+import OfflineRootOverlay from '@/offline/ui/OfflineRootOverlay.vue';
+
+const offlineMode = isOfflineMode();
 
 const { tt, getCurrentLanguageInfo, setLanguage, initLocale } = useI18n();
 const { showToast } = useI18nUIComponents();
@@ -66,7 +76,7 @@ const f7params = ref<Framework7Parameters>({
         tapHold: true
     },
     serviceWorker: {
-        path: isProduction() ? './sw.js' : undefined,
+        path: offlineMode ? undefined : (isProduction() ? './sw.js' : undefined),
         scope: './',
     },
     actions: {
@@ -231,7 +241,17 @@ initLocale(userStore.currentUserLanguage, settingsStore.appSettings.timeZone).th
 
 setExpenseAndIncomeAmountColor(userStore.currentUserExpenseAmountColor, userStore.currentUserIncomeAmountColor);
 
-if (isUserLogined()) {
+if (offlineMode) {
+    initOfflineRuntime().then(() => Promise.allSettled([
+        useAccountsStore().loadAllAccounts({ force: false }),
+        useTransactionCategoriesStore().loadAllCategories({ force: false }),
+        useTransactionTagsStore().loadAllTags({ force: false }),
+        useTransactionTagsStore().loadAllTagGroups({ force: false }),
+        useUserCustomIconsStore().loadAllCustomIcons({ force: false })
+    ])).catch(error => {
+        logger.error('failed to initialize offline runtime', error);
+    });
+} else if (isUserLogined()) {
     if (!settingsStore.appSettings.applicationLock || isUserUnlocked()) {
         // refresh token if user is logined
         tokensStore.refreshTokenAndRevokeOldToken().then(response => {
