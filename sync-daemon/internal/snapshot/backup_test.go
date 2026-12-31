@@ -548,3 +548,58 @@ func TestUploadGzipObjectWithFakeS3(t *testing.T) {
 		t.Fatalf("temp files leaked after failed UploadGzipObject: %v", entries)
 	}
 }
+
+func TestOnlineBackupWithFallback(t *testing.T) {
+	tmp := t.TempDir()
+	srcPath := filepath.Join(tmp, "src.db")
+	db, err := sql.Open("sqlite3", sqliteFileURI(srcPath, map[string]string{"mode": "rwc"}))
+	if err != nil {
+		t.Fatalf("open src: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a'), ('b');`); err != nil {
+		db.Close()
+		t.Fatalf("seed src: %v", err)
+	}
+	db.Close()
+
+	// 1) Real path: Online Backup succeeds without fallback.
+	dst1 := filepath.Join(tmp, "dst1.db")
+	used, err := OnlineBackupWithFallback(srcPath, dst1)
+	if err != nil || used {
+		t.Fatalf("want used=false err=nil, got used=%v err=%v", used, err)
+	}
+	if err := CheckIntegrity(dst1); err != nil {
+		t.Fatalf("integrity dst1: %v", err)
+	}
+
+	// 2) Online Backup fails -> real VACUUM INTO fallback succeeds.
+	dst2 := filepath.Join(tmp, "dst2.db")
+	used, err = runOnlineWithVacuumFallback(srcPath, dst2, func(string, string) error {
+		return errors.New("simulated online backup BUSY timeout")
+	}, VacuumIntoSnapshot)
+	if err != nil || !used {
+		t.Fatalf("want used=true err=nil, got used=%v err=%v", used, err)
+	}
+	if err := CheckIntegrity(dst2); err != nil {
+		t.Fatalf("integrity dst2: %v", err)
+	}
+	c2, _ := sql.Open("sqlite3", sqliteFileURI(dst2, map[string]string{"mode": "ro"}))
+	var n int
+	if err := c2.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil || n != 2 {
+		c2.Close()
+		t.Fatalf("dst2 rows=%d err=%v, want 2 rows", n, err)
+	}
+	c2.Close()
+
+	// 3) Both fail -> combined error and no partial dst file.
+	dst3 := filepath.Join(tmp, "dst3.db")
+	used, err = runOnlineWithVacuumFallback(srcPath, dst3,
+		func(string, string) error { return errors.New("online down") },
+		func(string, string) error { return errors.New("vacuum down") })
+	if err == nil || used {
+		t.Fatalf("want failure with used=false, got used=%v err=%v", used, err)
+	}
+	if _, statErr := os.Stat(dst3); !os.IsNotExist(statErr) {
+		t.Fatalf("partial dst3 should not exist, stat err=%v", statErr)
+	}
+}

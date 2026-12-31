@@ -269,6 +269,24 @@ func VacuumIntoSnapshot(srcPath, dstPath string) (retErr error) {
 	return nil
 }
 
+// OnlineBackupWithFallback runs the default OnlineBackupSQLite snapshot first and,
+// if it fails (e.g. 3s stall/BUSY timeout under concurrent writes), automatically
+// retries once with VacuumIntoSnapshot. Returns whether the fallback was used.
+// Both underlying methods clean up partial temp files on failure.
+func OnlineBackupWithFallback(srcPath, dstPath string) (bool, error) {
+	return runOnlineWithVacuumFallback(srcPath, dstPath, OnlineBackupSQLite, VacuumIntoSnapshot)
+}
+
+func runOnlineWithVacuumFallback(srcPath, dstPath string, onlineFn, vacuumFn func(string, string) error) (bool, error) {
+	if err := onlineFn(srcPath, dstPath); err != nil {
+		if vErr := vacuumFn(srcPath, dstPath); vErr != nil {
+			return false, fmt.Errorf("snapshot: online backup failed (%v); fallback VACUUM INTO also failed: %w", err, vErr)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // CheckIntegrity opens dbPath read-only and verifies PRAGMA integrity_check
 // returns exactly one row equal to "ok".
 func CheckIntegrity(dbPath string) error {
@@ -344,7 +362,7 @@ func snapshotToTempGzipSHA256(srcPath, innerName string) (gzPath, sha256Hex stri
 		name = "snapshot.db"
 	}
 	snapPath := filepath.Join(dir, name)
-	if err := OnlineBackupSQLite(srcPath, snapPath); err != nil {
+	if _, err := OnlineBackupWithFallback(srcPath, snapPath); err != nil {
 		return "", "", nil, err
 	}
 

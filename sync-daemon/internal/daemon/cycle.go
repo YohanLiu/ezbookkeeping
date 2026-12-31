@@ -71,8 +71,10 @@ func NewDefaultLoadSnapshot(prodDBPath string) replay.LoadSnapshotFunc {
 		defer os.RemoveAll(dir)
 
 		tmpPath := filepath.Join(dir, "snap.db")
-		if err := snapshot.OnlineBackupSQLite(prodDBPath, tmpPath); err != nil {
+		if usedVac, err := snapshot.OnlineBackupWithFallback(prodDBPath, tmpPath); err != nil {
 			return nil, fmt.Errorf("daemon: online backup production db: %w", err)
+		} else if usedVac {
+			log.Printf("daemon: warn: Online Backup failed; snapshot completed via VACUUM INTO fallback")
 		}
 		db, err := sql.Open("sqlite3", tmpPath+"?mode=ro")
 		if err != nil {
@@ -98,7 +100,7 @@ func ProbeProductionSchema(ctx context.Context, prodDBPath string) (missingCriti
 	defer os.RemoveAll(dir)
 
 	tmpPath := filepath.Join(dir, "probe.db")
-	if err := snapshot.OnlineBackupSQLite(prodDBPath, tmpPath); err != nil {
+	if _, err := snapshot.OnlineBackupWithFallback(prodDBPath, tmpPath); err != nil {
 		return nil, nil, fmt.Errorf("daemon: online backup for schema probe: %w", err)
 	}
 	db, err := sql.Open("sqlite3", tmpPath+"?mode=ro")

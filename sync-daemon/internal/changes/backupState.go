@@ -74,7 +74,7 @@ func BackupStateDBIfDue(ctx context.Context, store *state.Store, stateDBPath str
 	defer os.RemoveAll(tmpDir)
 
 	tmpDB := filepath.Join(tmpDir, "state.db")
-	if err := snapshot.OnlineBackupSQLite(stateDBPath, tmpDB); err != nil {
+	if _, err := snapshot.OnlineBackupWithFallback(stateDBPath, tmpDB); err != nil {
 		return false, fmt.Errorf("changes: online backup state.db: %w", err)
 	}
 	if err := snapshot.CheckIntegrity(tmpDB); err != nil {
