@@ -1,0 +1,12 @@
+{
+  "name": "@capacitor-community/secure-storage",
+  "version": "0.12.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "module": "index.js",
+  "types": "index.d.ts",
+  "dependencies": {
+    "capacitor-secure-storage-plugin": "0.12.0"
+  }
+}
