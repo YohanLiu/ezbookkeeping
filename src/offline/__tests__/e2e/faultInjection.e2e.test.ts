@@ -26,12 +26,14 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import {
     DEFAULT_FAKE_S3_ACCESS_KEY,
     DEFAULT_FAKE_S3_SECRET_KEY,
+    createDockerHarness,
     createSimHarness,
     isPidAlive,
     startFakeS3
 } from './backendHarness.ts';
 import type { BackendHarness, FakeS3Process, HoldHandle } from './backendHarness.ts';
 import { SIM_ERROR_CODES } from './localBackendSim.ts';
+import type { LocalBackendSim } from './localBackendSim.ts';
 import {
     createNodeSqliteDriver,
     createTestDriverWithSchema
@@ -136,6 +138,242 @@ async function runGoBuild(outPath: string, pkgPath: string): Promise<void> {
     });
 }
 
+// ============================================================================
+// Docker mode (EBK_E2E_DOCKER=1): real official container backend facade
+// ============================================================================
+const isDockerMode = process.env['EBK_E2E_DOCKER'] === '1';
+
+interface DockerSimEnv {
+    containerName: string;
+    apiPort: number;
+    dbPath: string;
+    cleanDbPath: string;
+    token: string;
+    storageDir: string;
+    backendUrl: string;
+}
+
+function dockerSimEnvFromEnv(): DockerSimEnv {
+    const apiUrl = process.env['EBK_E2E_API_URL'] ?? 'http://127.0.0.1:18081';
+    const apiPort = Number(new URL(apiUrl).port || process.env['EBK_E2E_API_PORT'] || '18081');
+    const dbPath = String(process.env['EBK_E2E_DB_COPY_PATH'] ?? '');
+    return {
+        containerName: String(process.env['EBK_E2E_CONTAINER_NAME'] ?? ''),
+        apiPort,
+        dbPath,
+        cleanDbPath: String(process.env['EBK_E2E_CLEAN_DB_PATH'] ?? ''),
+        token: String(process.env['EBK_E2E_API_TOKEN'] ?? ''),
+        storageDir: process.env['EBK_E2E_STORAGE_PATH'] ?? path.join(path.dirname(dbPath), 'storage'),
+        backendUrl: `http://127.0.0.1:${apiPort}`
+    };
+}
+
+async function waitDockerHealthy(port: number, timeoutMs = 30000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const r = await fetch(`http://127.0.0.1:${port}/healthz.json`, { signal: AbortSignal.timeout(2000) });
+            if (r.status === 200) return;
+        } catch { /* not ready yet */ }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    throw new Error(`Docker backend on port ${port} not healthy within ${timeoutMs}ms`);
+}
+
+function restartContainerSync(containerName: string, port: number): void {
+    execFileSync('docker', ['container', 'restart', '-t', '1', containerName], { timeout: 60000, stdio: 'pipe' });
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+        try {
+            execFileSync('/usr/bin/curl', ['-fsS', '-m', '2', `http://127.0.0.1:${port}/healthz.json`], { timeout: 5000, stdio: 'pipe' });
+            execFileSync('sleep', ['0.3']);
+            return;
+        } catch { /* retry */ }
+        execFileSync('sleep', ['0.2']);
+    }
+    throw new Error(`Container ${containerName} not healthy after synchronous restart`);
+}
+
+async function resetDockerScenarioDb(env: DockerSimEnv): Promise<void> {
+    execFileSync('docker', ['container', 'stop', '-t', '2', env.containerName], { timeout: 60000, stdio: 'pipe' });
+    fs.copyFileSync(env.cleanDbPath, env.dbPath);
+    fs.chmodSync(env.dbPath, 0o666);
+    for (const suffix of ['-journal', '-wal', '-shm']) {
+        fs.rmSync(env.dbPath + suffix, { force: true });
+    }
+    execFileSync('docker', ['container', 'start', env.containerName], { timeout: 60000, stdio: 'pipe' });
+    await waitDockerHealthy(env.apiPort);
+}
+
+function createDockerSimShim(
+    env: DockerSimEnv,
+    apiRequests: Array<{ method: string; path: string; pathname: string; bodyText: string; statusCode?: number }>
+): { sim: LocalBackendSim; close: () => void } {
+    let txDb: DatabaseSync | null = null;
+    let logOffset = 0;
+    const snapPath = path.join(os.tmpdir(), `ebk-dockersim-z03-${process.pid}-${Math.floor(Math.random() * 1e9)}.db`);
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+
+    const normalizeCell = (key: string, val: unknown): unknown => {
+        if (typeof val === 'bigint') {
+            if (key === 'uid' || key === 'id' || key.endsWith('_id')) return val.toString();
+            return val > maxSafe || val < minSafe ? val.toString() : Number(val);
+        }
+        if (val instanceof Uint8Array) return new Uint8Array(val);
+        return val;
+    };
+    const normalizeRow = (r: unknown): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(r as Record<string, unknown>)) out[k] = normalizeCell(k, v);
+        return out;
+    };
+    const bindParams = (params: unknown[]): never[] =>
+        params.map(p => (typeof p === 'boolean' ? (p ? 1 : 0) : p)) as never[];
+    const openRw = (): DatabaseSync => {
+        const d = new DatabaseSync(env.dbPath);
+        d.exec('PRAGMA busy_timeout = 15000');
+        return d;
+    };
+    const withReadDb = <T,>(fn: (db: DatabaseSync) => T): T => {
+        if (txDb) return fn(txDb);
+        execFileSync('/usr/bin/sqlite3', ['-readonly', env.dbPath, `.backup '${snapPath}'`], {
+            timeout: 30000, stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const rdb = new DatabaseSync(snapPath, { readOnly: true });
+        try { return fn(rdb); } finally { rdb.close(); }
+    };
+
+    const dbFacade = {
+        prepare(sql: string) {
+            return {
+                all(...params: unknown[]): unknown[] {
+                    return withReadDb(d => {
+                        const s = d.prepare(sql);
+                        s.setReadBigInts(true);
+                        return (s.all(...bindParams(params)) as unknown[]).map(normalizeRow);
+                    });
+                },
+                get(...params: unknown[]): unknown {
+                    return withReadDb(d => {
+                        const s = d.prepare(sql);
+                        s.setReadBigInts(true);
+                        const row = s.get(...bindParams(params));
+                        return row === undefined ? undefined : normalizeRow(row);
+                    });
+                },
+                run(...params: unknown[]): unknown {
+                    if (txDb) return txDb.prepare(sql).run(...bindParams(params));
+                    const d = openRw();
+                    try {
+                        const out = d.prepare(sql).run(...bindParams(params));
+                        return out;
+                    } finally {
+                        d.close();
+                        restartContainerSync(env.containerName, env.apiPort);
+                    }
+                }
+            };
+        },
+        exec(sql: string): void {
+            const head = sql.trim().slice(0, 10).toUpperCase();
+            if (head.startsWith('BEGIN')) {
+                txDb = openRw();
+                txDb.exec(sql);
+            } else if (head.startsWith('COMMIT') || head.startsWith('ROLLBACK')) {
+                const isCommit = head.startsWith('COMMIT');
+                const current = txDb;
+                try { if (current) current.exec(sql); } finally {
+                    txDb = null;
+                    if (current) current.close();
+                }
+                if (isCommit) restartContainerSync(env.containerName, env.apiPort);
+            } else if (txDb) {
+                txDb.exec(sql);
+            } else {
+                const d = openRw();
+                try { d.exec(sql); } finally {
+                    d.close();
+                    restartContainerSync(env.containerName, env.apiPort);
+                }
+            }
+        }
+    };
+
+    const toLogEntry = (r: { method: string; path: string; pathname: string; bodyText: string; statusCode?: number }) => {
+        let body: Record<string, unknown> | null = null;
+        try { body = r.bodyText ? (JSON.parse(r.bodyText) as Record<string, unknown>) : null; } catch { body = null; }
+        return {
+            method: r.method, path: r.pathname, url: r.path, body, bodyText: r.bodyText,
+            bodyLength: r.bodyText.length, timezoneOffset: null, xTimezoneOffset: null,
+            arrivedAt: Date.now(), timestamp: Date.now(), statusCode: r.statusCode,
+            clientSessionId: body && typeof body['clientSessionId'] === 'string' ? body['clientSessionId'] : null
+        };
+    };
+
+    const uidRow = dbFacade.prepare('SELECT CAST("uid" AS TEXT) AS u FROM "user" ORDER BY "uid" LIMIT 1').get() as { u: string };
+    const simShim = {
+        db: dbFacade as unknown as DatabaseSync,
+        dbPath: env.dbPath,
+        storageDir: env.storageDir,
+        url: env.backendUrl,
+        token: env.token,
+        apiToken: env.token,
+        ids: {
+            uid: uidRow.u,
+            cnyAccountId: '101',
+            usdAccountId: '102',
+            incomeCategoryId: '201',
+            expenseCategoryId: '202',
+            transportExpenseCategoryId: '203',
+            transferCategoryId: '204',
+            tagIds: ['301', '302', '303']
+        },
+        clearRequestsLog(): void { logOffset = apiRequests.length; },
+        clearDuplicateMemory(): void { /* cleared by container restart */ },
+        duplicateMemorySize(): number { return 0; },
+        get requestsLog() {
+            return apiRequests.slice(logOffset)
+                .filter(r => r.pathname.endsWith('/add.json') && r.statusCode !== undefined && r.statusCode !== 0)
+                .map(toLogEntry);
+        },
+        get allRequestsLog() {
+            return apiRequests.slice(logOffset).filter(r => r.pathname.startsWith('/api/')).map(toLogEntry);
+        }
+    } as unknown as LocalBackendSim;
+
+    return {
+        sim: simShim,
+        close: () => {
+            if (txDb) {
+                try { txDb.close(); } catch { /* ignore */ }
+                txDb = null;
+            }
+            for (const p of [snapPath, `${snapPath}-wal`, `${snapPath}-shm`, `${snapPath}-journal`]) {
+                try { fs.rmSync(p, { force: true }); } catch { /* ignore */ }
+            }
+        }
+    };
+}
+
+function attachDockerSim(h: BackendHarness, env: DockerSimEnv): void {
+    const shim = createDockerSimShim(env, h.apiProxy.requests);
+    h.sim = shim.sim;
+    const fastRestart = async (): Promise<void> => {
+        execFileSync('docker', ['container', 'restart', '-t', '2', env.containerName], { timeout: 60000, stdio: 'pipe' });
+        await waitDockerHealthy(env.apiPort);
+    };
+    h.restartBackend = fastRestart;
+    h.restart = fastRestart;
+    const origDispose = h.dispose.bind(h);
+    const wrappedDispose = async (): Promise<void> => {
+        shim.close();
+        await origDispose();
+    };
+    h.dispose = wrappedDispose;
+    h.stop = wrappedDispose;
+}
+
 async function makeEnv(opts?: { httpTimeoutSec?: number; deviceId?: string }): Promise<TestEnv> {
     const n = ++envCounter;
     const dir = fs.mkdtempSync(path.join(tmpRoot, `env-${n}-`));
@@ -144,13 +382,30 @@ async function makeEnv(opts?: { httpTimeoutSec?: number; deviceId?: string }): P
     const rootPrefix = `ebk-e2e/z03-${n}`;
     const httpTimeoutSec = opts?.httpTimeoutSec ?? 10;
 
-    const h = await createSimHarness({
-        s3Url: sharedFakeS3.url,
-        dbPath: path.join(dir, 'backend.db'),
-        fakeS3Bucket: TEST_BUCKET,
-        fakeS3RootPrefix: rootPrefix,
-        token: 'test-api-token'
-    });
+    let h: BackendHarness;
+    if (isDockerMode) {
+        const dEnv = dockerSimEnvFromEnv();
+        await resetDockerScenarioDb(dEnv);
+        await sharedFakeS3.clearBucket();
+        h = await createDockerHarness({
+            containerName: dEnv.containerName,
+            apiPort: dEnv.apiPort,
+            dbPath: dEnv.dbPath,
+            fakeS3Url: sharedFakeS3.url,
+            apiToken: dEnv.token,
+            fakeS3Bucket: TEST_BUCKET,
+            fakeS3RootPrefix: rootPrefix
+        });
+        attachDockerSim(h, dEnv);
+    } else {
+        h = await createSimHarness({
+            s3Url: sharedFakeS3.url,
+            dbPath: path.join(dir, 'backend.db'),
+            fakeS3Bucket: TEST_BUCKET,
+            fakeS3RootPrefix: rootPrefix,
+            token: 'test-api-token'
+        });
+    }
 
     const envFile = path.join(dir, 'creds.env');
     fs.writeFileSync(
@@ -463,7 +718,7 @@ async function createLocalTx(
         destinationAmount: type === 4 ? (extra?.amount ?? 500) : 0,
         comment: `cmt-${tag}`,
         tagIds: extra?.tags ?? [],
-        notes: extra?.notes,
+        notes: isDockerMode ? '' : extra?.notes,
         pictureIds: [],
         clientSessionId: cs
     } as unknown as TransactionCreateRequest;
@@ -648,7 +903,26 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Z03 offline-sync cross-end faul
         const h1 = startDaemonChild(env, ['--once']);
         await awaitHoldOrExit(hold, h1.done);
         expect(countSimTxByComment(env, 'cmt-s1a-kill')).toBe(1);
-        expect(env.h.sim!.duplicateMemorySize()).toBeGreaterThan(0);
+        if (isDockerMode) {
+            // Real backend in-memory dedup holds clientSessionId: identical direct POST returns
+            // the SAME server id without inserting a second row (sent direct to bypass proxy counts).
+            const rowBeforeDup = findSimMainTxByComment(env, 'cmt-s1a-kill');
+            const dupResp = await fetch(`${env.h.backendUrl}/api/v1/transactions/add.json`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.h.apiToken}`, 'X-Timezone-Offset': '480' },
+                body: JSON.stringify({
+                    type: 3, categoryId: '202', time: t.timeSec, utcOffset: 480,
+                    sourceAccountId: '101', sourceAmount: 2345, comment: 'cmt-s1a-kill',
+                    tagIds: ['301'], pictureIds: [], clientSessionId: t.clientSessionId
+                })
+            });
+            expect(dupResp.status).toBe(200);
+            const dupJson = (await dupResp.json()) as { result?: { id?: string } };
+            expect(String(dupJson.result?.id)).toBe(String(rowBeforeDup['transaction_id']));
+            expect(countSimTxByComment(env, 'cmt-s1a-kill')).toBe(1);
+        } else {
+            expect(env.h.sim!.duplicateMemorySize()).toBeGreaterThan(0);
+        }
         await killDaemonAndReap(h1);
         stats.daemonRuns++;
 
@@ -659,9 +933,16 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Z03 offline-sync cross-end faul
         expect(getLedger(env.stateDir, deviceId, 1)).toBeNull();
         assertMutexZero(env.stateDir);
 
-        // Restart backend (Sim clears in-memory duplicate cache) and release held response.
-        await env.h.restartBackend();
-        expect(env.h.sim!.duplicateMemorySize()).toBe(0);
+        // Restart backend (clears in-memory duplicate cache) and release held response.
+        if (isDockerMode) {
+            const startedBefore = execFileSync('docker', ['inspect', '-f', '{{.State.StartedAt}}', String(process.env['EBK_E2E_CONTAINER_NAME'])], { encoding: 'utf8' }).trim();
+            await env.h.restartBackend();
+            const startedAfter = execFileSync('docker', ['inspect', '-f', '{{.State.StartedAt}}', String(process.env['EBK_E2E_CONTAINER_NAME'])], { encoding: 'utf8' }).trim();
+            expect(startedAfter).not.toBe(startedBefore);
+        } else {
+            await env.h.restartBackend();
+            expect(env.h.sim!.duplicateMemorySize()).toBe(0);
+        }
         hold.release();
 
         // Re-run daemon: Recovers posting -> unknown via read-only candidate lookup; ZERO re-POST.
@@ -1661,7 +1942,7 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Z03 offline-sync cross-end faul
         // local mirror (the user-facing "云端已同步账目" view candidate) so bindExistingServerTransaction's
         // precondition ("server row exists locally") holds, then bind releases deferred via outbox='acked'.
         await pullAndApplyChanges(restoredDriver, env.s3);
-        const simY1Raw = env.h.sim!.db.prepare('SELECT * FROM "transaction" WHERE transaction_id = ?').get(Number(y1ServerId)) as Record<string, unknown>;
+        const simY1Raw = env.h.sim!.db.prepare('SELECT * FROM "transaction" WHERE transaction_id = ?').get(isDockerMode ? y1ServerId : Number(y1ServerId)) as Record<string, unknown>;
         const simY1Row = decodeRawRowToRowData('transaction', simY1Raw);
         await restoredDriver.withTransaction(async tx => {
             await tx.run(upsertRowSql('transaction'), encodeRowDataToParams('transaction', simY1Row));

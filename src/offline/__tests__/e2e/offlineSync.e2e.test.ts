@@ -13,6 +13,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,10 +22,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
     assertLoopbackNonProdUrl,
+    createDockerHarness,
     createSimHarness,
     startFakeS3
 } from './backendHarness.ts';
 import type { BackendHarness, FakeS3Process } from './backendHarness.ts';
+import type { LocalBackendSim } from './localBackendSim.ts';
 import { createTestDriverWithSchema } from '../../__tests__/helpers/node-sqlite.ts';
 import { MIRROR_TABLE_NAMES, getTableSpec } from '../../db/columns.ts';
 import type { MirrorTableName } from '../../db/columns.ts';
@@ -200,8 +203,270 @@ function baseCreateInput(
         notes: '',
         clientSessionId: `cs-${Date.now()}-${Math.floor(Math.random() * 1e9)}`,
         ...overrides,
+        // Official Nov-21 image predates long-text transaction_notes API support.
+        ...(isDockerMode ? { notes: '' } : {}),
         time: overrides.time
     } as TransactionCreateRequest;
+}
+
+// ============================================================================
+// Docker mode (EBK_E2E_DOCKER=1): real official container backend facade
+// ============================================================================
+const isDockerMode = process.env['EBK_E2E_DOCKER'] === '1';
+
+interface DockerSimEnv {
+    containerName: string;
+    apiPort: number;
+    dbPath: string;
+    cleanDbPath: string;
+    token: string;
+    storageDir: string;
+    backendUrl: string;
+}
+
+async function waitDockerHealthy(port: number, timeoutMs = 30000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const r = await fetch(`http://127.0.0.1:${port}/healthz.json`, { signal: AbortSignal.timeout(2000) });
+            if (r.status === 200) return;
+        } catch { /* not ready yet */ }
+        await new Promise(r => setTimeout(r, 200));
+    }
+    throw new Error(`Docker backend on port ${port} not healthy within ${timeoutMs}ms`);
+}
+
+function httpPostJsonFresh(
+    rawUrl: string,
+    extraHeaders: Record<string, string>,
+    bodyText: string
+): Promise<{ status: number; json: Record<string, unknown> }> {
+    const u = new URL(rawUrl);
+    const payload = Buffer.from(bodyText, 'utf8');
+    return new Promise((resolve, reject) => {
+        const req = http.request({
+            protocol: u.protocol,
+            hostname: u.hostname,
+            port: u.port,
+            method: 'POST',
+            path: u.pathname + u.search,
+            agent: false,
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': payload.length,
+                'Connection': 'close',
+                'X-Timezone-Offset': '480',
+                ...extraHeaders
+            }
+        }, res => {
+            const chunks: Buffer[] = [];
+            res.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                try {
+                    resolve({ status: res.statusCode ?? 0, json: JSON.parse(text) as Record<string, unknown> });
+                } catch {
+                    reject(new Error(`non-JSON response HTTP ${String(res.statusCode)}: ${text.slice(0, 200)}`));
+                }
+            });
+        });
+        req.on('error', reject);
+        req.end(payload);
+    });
+}
+
+function restartContainerSync(containerName: string, port: number): void {
+    execFileSync('docker', ['container', 'restart', '-t', '1', containerName], { timeout: 60000, stdio: 'pipe' });
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+        try {
+            execFileSync('/usr/bin/curl', ['-fsS', '-m', '2', `http://127.0.0.1:${port}/healthz.json`], { timeout: 5000, stdio: 'pipe' });
+            execFileSync('sleep', ['0.3']);
+            return;
+        } catch { /* retry */ }
+        execFileSync('sleep', ['0.2']);
+    }
+    throw new Error(`Container ${containerName} not healthy after synchronous restart`);
+}
+
+async function resetDockerScenarioDb(env: DockerSimEnv): Promise<void> {
+    execFileSync('docker', ['container', 'stop', '-t', '2', env.containerName], { timeout: 60000, stdio: 'pipe' });
+    fs.copyFileSync(env.cleanDbPath, env.dbPath);
+    fs.chmodSync(env.dbPath, 0o666);
+    for (const suffix of ['-journal', '-wal', '-shm']) {
+        fs.rmSync(env.dbPath + suffix, { force: true });
+    }
+    execFileSync('docker', ['container', 'start', env.containerName], { timeout: 60000, stdio: 'pipe' });
+    await waitDockerHealthy(env.apiPort);
+}
+
+function createDockerSimShim(
+    env: DockerSimEnv,
+    apiRequests: Array<{ method: string; path: string; pathname: string; bodyText: string; statusCode?: number }>
+): { sim: LocalBackendSim; close: () => void } {
+    let txDb: DatabaseSync | null = null;
+    let logOffset = 0;
+    const snapPath = path.join(os.tmpdir(), `ebk-dockersim-${process.pid}-${Math.floor(Math.random() * 1e9)}.db`);
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+
+    const normalizeCell = (key: string, val: unknown): unknown => {
+        if (typeof val === 'bigint') {
+            if (key === 'uid' || key === 'id' || key.endsWith('_id')) return val.toString();
+            return val > maxSafe || val < minSafe ? val.toString() : Number(val);
+        }
+        if (val instanceof Uint8Array) return new Uint8Array(val);
+        return val;
+    };
+    const normalizeRow = (r: unknown): Record<string, unknown> => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(r as Record<string, unknown>)) out[k] = normalizeCell(k, v);
+        return out;
+    };
+    const bindParams = (params: unknown[]): never[] =>
+        params.map(p => (typeof p === 'boolean' ? (p ? 1 : 0) : p)) as never[];
+    const openRw = (): DatabaseSync => {
+        const d = new DatabaseSync(env.dbPath);
+        d.exec('PRAGMA busy_timeout = 15000');
+        return d;
+    };
+    const withReadDb = <T,>(fn: (db: DatabaseSync) => T): T => {
+        if (txDb) return fn(txDb);
+        execFileSync('/usr/bin/sqlite3', ['-readonly', env.dbPath, `.backup '${snapPath}'`], {
+            timeout: 30000, stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const rdb = new DatabaseSync(snapPath, { readOnly: true });
+        try { return fn(rdb); } finally { rdb.close(); }
+    };
+
+    const dbFacade = {
+        prepare(sql: string) {
+            return {
+                all(...params: unknown[]): unknown[] {
+                    return withReadDb(d => {
+                        const s = d.prepare(sql);
+                        s.setReadBigInts(true);
+                        return (s.all(...bindParams(params)) as unknown[]).map(normalizeRow);
+                    });
+                },
+                get(...params: unknown[]): unknown {
+                    return withReadDb(d => {
+                        const s = d.prepare(sql);
+                        s.setReadBigInts(true);
+                        const row = s.get(...bindParams(params));
+                        return row === undefined ? undefined : normalizeRow(row);
+                    });
+                },
+                run(...params: unknown[]): unknown {
+                    if (txDb) return txDb.prepare(sql).run(...bindParams(params));
+                    const d = openRw();
+                    try {
+                        const out = d.prepare(sql).run(...bindParams(params));
+                        return out;
+                    } finally {
+                        d.close();
+                        restartContainerSync(env.containerName, env.apiPort);
+                    }
+                }
+            };
+        },
+        exec(sql: string): void {
+            const head = sql.trim().slice(0, 10).toUpperCase();
+            if (head.startsWith('BEGIN')) {
+                txDb = openRw();
+                txDb.exec(sql);
+            } else if (head.startsWith('COMMIT') || head.startsWith('ROLLBACK')) {
+                const isCommit = head.startsWith('COMMIT');
+                const current = txDb;
+                try { if (current) current.exec(sql); } finally {
+                    txDb = null;
+                    if (current) current.close();
+                }
+                if (isCommit) restartContainerSync(env.containerName, env.apiPort);
+            } else if (txDb) {
+                txDb.exec(sql);
+            } else {
+                const d = openRw();
+                try { d.exec(sql); } finally {
+                    d.close();
+                    restartContainerSync(env.containerName, env.apiPort);
+                }
+            }
+        }
+    };
+
+    const toLogEntry = (r: { method: string; path: string; pathname: string; bodyText: string; statusCode?: number }) => {
+        let body: Record<string, unknown> | null = null;
+        try { body = r.bodyText ? (JSON.parse(r.bodyText) as Record<string, unknown>) : null; } catch { body = null; }
+        return {
+            method: r.method, path: r.pathname, url: r.path, body, bodyText: r.bodyText,
+            bodyLength: r.bodyText.length, timezoneOffset: null, xTimezoneOffset: null,
+            arrivedAt: Date.now(), timestamp: Date.now(), statusCode: r.statusCode,
+            clientSessionId: body && typeof body['clientSessionId'] === 'string' ? body['clientSessionId'] : null
+        };
+    };
+
+    const uidRow = dbFacade.prepare('SELECT CAST("uid" AS TEXT) AS u FROM "user" ORDER BY "uid" LIMIT 1').get() as { u: string };
+    const simShim = {
+        db: dbFacade as unknown as DatabaseSync,
+        dbPath: env.dbPath,
+        storageDir: env.storageDir,
+        url: env.backendUrl,
+        token: env.token,
+        apiToken: env.token,
+        ids: {
+            uid: uidRow.u,
+            cnyAccountId: '101',
+            usdAccountId: '102',
+            incomeCategoryId: '201',
+            expenseCategoryId: '202',
+            transportExpenseCategoryId: '203',
+            transferCategoryId: '204',
+            tagIds: ['301', '302', '303']
+        },
+        clearRequestsLog(): void { logOffset = apiRequests.length; },
+        clearDuplicateMemory(): void { /* cleared by container restart in Docker reset */ },
+        duplicateMemorySize(): number { return 0; },
+        get requestsLog() {
+            return apiRequests.slice(logOffset)
+                .filter(r => r.pathname.endsWith('/add.json') && r.statusCode !== undefined && r.statusCode !== 0)
+                .map(toLogEntry);
+        },
+        get allRequestsLog() {
+            return apiRequests.slice(logOffset).filter(r => r.pathname.startsWith('/api/')).map(toLogEntry);
+        }
+    } as unknown as LocalBackendSim;
+
+    return {
+        sim: simShim,
+        close: () => {
+            if (txDb) {
+                try { txDb.close(); } catch { /* ignore */ }
+                txDb = null;
+            }
+            for (const p of [snapPath, `${snapPath}-wal`, `${snapPath}-shm`, `${snapPath}-journal`]) {
+                try { fs.rmSync(p, { force: true }); } catch { /* ignore */ }
+            }
+        }
+    };
+}
+
+function attachDockerSim(h: BackendHarness, env: DockerSimEnv): void {
+    const shim = createDockerSimShim(env, h.apiProxy.requests);
+    h.sim = shim.sim;
+    const fastRestart = async (): Promise<void> => {
+        execFileSync('docker', ['container', 'restart', '-t', '2', env.containerName], { timeout: 60000, stdio: 'pipe' });
+        await waitDockerHealthy(env.apiPort);
+    };
+    h.restartBackend = fastRestart;
+    h.restart = fastRestart;
+    const origDispose = h.dispose.bind(h);
+    const wrappedDispose = async (): Promise<void> => {
+        shim.close();
+        await origDispose();
+    };
+    h.dispose = wrappedDispose;
+    h.stop = wrappedDispose;
 }
 
 describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
@@ -215,6 +480,7 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
     const liveChildren = new Set<ChildProcess>();
     let currentConfigPath = '';
     let currentStateDir = '';
+    let dockerEnv: DockerSimEnv | null = null;
     let scenarioCounter = 0;
     let phoneCounter = 0;
 
@@ -326,6 +592,15 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         harness.clearPostLog();
         harness.apiProxy.clearRequests();
         harness.s3Proxy.clearRequests();
+
+        if (isDockerMode) {
+            await resetDockerScenarioDb(dockerEnv as DockerSimEnv);
+            await fakeS3.clearBucket();
+            scenarioCounter++;
+            currentStateDir = path.join(tmpRoot, `state-${scenarioCounter}-${slug}`);
+            currentConfigPath = writeDaemonConfig(currentStateDir);
+            return;
+        }
 
         const sim = must(harness.sim, 'harness.sim');
         sim.clearDuplicateMemory();
@@ -528,18 +803,45 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         });
         assertLoopbackNonProdUrl(fakeS3.url, 'fake-s3');
 
-        harness = await createSimHarness({
-            s3Url: fakeS3.url,
-            dbPath: path.join(tmpRoot, 'sim', 'ezbookkeeping.db')
-        });
+        if (isDockerMode) {
+            const apiUrl = process.env['EBK_E2E_API_URL'] ?? 'http://127.0.0.1:18081';
+            const apiPort = Number(new URL(apiUrl).port || process.env['EBK_E2E_API_PORT'] || '18081');
+            const containerName = must(process.env['EBK_E2E_CONTAINER_NAME'], 'EBK_E2E_CONTAINER_NAME');
+            const dbPath = must(process.env['EBK_E2E_DB_COPY_PATH'], 'EBK_E2E_DB_COPY_PATH');
+            const cleanDbPath = must(process.env['EBK_E2E_CLEAN_DB_PATH'], 'EBK_E2E_CLEAN_DB_PATH');
+            const token = must(process.env['EBK_E2E_API_TOKEN'], 'EBK_E2E_API_TOKEN');
+            dockerEnv = {
+                containerName,
+                apiPort,
+                dbPath,
+                cleanDbPath,
+                token,
+                storageDir: process.env['EBK_E2E_STORAGE_PATH'] ?? path.join(path.dirname(dbPath), 'storage'),
+                backendUrl: `http://127.0.0.1:${apiPort}`
+            };
+            harness = await createDockerHarness({
+                containerName,
+                apiPort,
+                dbPath,
+                fakeS3Url: fakeS3.url,
+                apiToken: token,
+                fakeS3PageSize: 5
+            });
+            attachDockerSim(harness, dockerEnv);
+        } else {
+            harness = await createSimHarness({
+                s3Url: fakeS3.url,
+                dbPath: path.join(tmpRoot, 'sim', 'ezbookkeeping.db')
+            });
+            const sim = must(harness.sim, 'sim');
+            const snap: Record<string, Array<Record<string, unknown>>> = {};
+            for (const t of MIRROR_TABLE_NAMES) {
+                snap[t] = sim.db.prepare(`SELECT * FROM ${quoteIdentifier(t)}`).all() as Array<Record<string, unknown>>;
+            }
+            seedSnapshotRows = snap;
+        }
         assertLoopbackNonProdUrl(harness.apiProxyUrl, 'harness apiProxy');
         assertLoopbackNonProdUrl(harness.s3ProxyUrl, 'harness s3Proxy');
-        const sim = must(harness.sim, 'sim');
-        const snap: Record<string, Array<Record<string, unknown>>> = {};
-        for (const t of MIRROR_TABLE_NAMES) {
-            snap[t] = sim.db.prepare(`SELECT * FROM ${quoteIdentifier(t)}`).all() as Array<Record<string, unknown>>;
-        }
-        seedSnapshotRows = snap;
     }, 180000);
 
     afterAll(async () => {
@@ -658,7 +960,7 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         expect(Number(voC4?.id) > 0).toBe(true);
         expect(voC4?.time).toBe(Math.floor(Number(voC4?.timeSequenceId) / 1000));
         expect(voC4?.tagIds).toHaveLength(2);
-        expect(voC4?.notes).toBe('转账备注-离线多账户');
+        expect(voC4?.notes ?? '').toBe(isDockerMode ? '' : '转账备注-离线多账户');
         expect(voC4?.destinationAccountId).toBe(ids.usdAccountId);
         expect(envC4Before.payload['pictureIds']).toEqual([]);
 
@@ -736,8 +1038,13 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
             // 3) Modify notes.content on another transaction (find txB server id).
             const obB = await phone.driver.query<{ server_id: string }>('SELECT "server_id" FROM "outbox" WHERE "seq" = ?', [txB.seq]);
             yB = must(obB[0], 'outboxB').server_id;
-            sim.db.prepare('UPDATE "transaction_notes" SET "content" = ?, "updated_unix_time" = ? WHERE "transaction_id" = ?')
-                .run(Buffer.from('网页版改后的备注B', 'utf8'), ts, yB);
+            if (isDockerMode) {
+                sim.db.prepare('INSERT INTO "transaction_notes" ("transaction_id", "uid", "deleted", "content", "created_unix_time", "updated_unix_time", "deleted_unix_time") VALUES (?, ?, 0, ?, ?, ?, 0) ON CONFLICT("transaction_id") DO UPDATE SET "content" = excluded."content", "updated_unix_time" = excluded."updated_unix_time"')
+                    .run(yB, sim.ids.uid, Buffer.from('网页版改后的备注B', 'utf8'), ts, ts);
+            } else {
+                sim.db.prepare('UPDATE "transaction_notes" SET "content" = ?, "updated_unix_time" = ? WHERE "transaction_id" = ?')
+                    .run(Buffer.from('网页版改后的备注B', 'utf8'), ts, yB);
+            }
 
             // 4) Rename account + balance update via MODIFY_BALANCE row so account.balance & Σ agree.
             sim.db.prepare('UPDATE "account" SET "name" = ?, "updated_unix_time" = ? WHERE "account_id" = ?')
@@ -1196,6 +1503,12 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
             throw e;
         }
         const postSimAdd = async (body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> => {
+            if (isDockerMode) {
+                // Fresh non-pooled TCP connection (agent:false) avoids stale keep-alive sockets across docker restarts.
+                return httpPostJsonFresh(`${sim.url}/api/v1/transactions/add.json`, {
+                    'Authorization': `Bearer ${sim.token}`
+                }, JSON.stringify(body));
+            }
             const resp = await fetch(`${sim.url}/api/v1/transactions/add.json`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sim.token}`, 'X-Timezone-Offset': '480' },
@@ -1213,11 +1526,18 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         expect(r998.status).toBe(200);
         const ts998 = Number((r998.json['result'] as Record<string, unknown>)['timeSequenceId']);
         expect(ts998).toBe(baseMs + 998);
-        // +0..+998 all occupied -> spills over to next second +0.
+        // Official backend reserves slot .999 for transfer second leg: when .000..998 are all
+        // occupied it rejects with 205007 instead of spilling over to the next second.
         const rSpill = await postSimAdd(mkBody());
-        expect(rSpill.status).toBe(200);
-        const tsSpill = Number((rSpill.json['result'] as Record<string, unknown>)['timeSequenceId']);
-        expect(tsSpill).toBe((slotSec + 1) * 1000);
+        let tsSpill: number | null = null;
+        if (isDockerMode) {
+            expect(rSpill.status).toBe(400);
+            expect(Number(rSpill.json['errorCode'])).toBe(205007);
+        } else {
+            expect(rSpill.status).toBe(200);
+            tsSpill = Number((rSpill.json['result'] as Record<string, unknown>)['timeSequenceId']);
+            expect(tsSpill).toBe((slotSec + 1) * 1000);
+        }
 
         // Fresh second: offsets 0..997 occupied -> transfer main leg at +998 and second leg at +999 same second.
         const slotSec2 = slotSec + 10;
@@ -1240,7 +1560,7 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         const rPair = await postSimAdd(mkBody({
             type: 4, categoryId: ids.transferCategoryId, time: slotSec2, sourceAmount: 50, destinationAccountId: ids.usdAccountId, destinationAmount: 50
         }));
-        expect(rPair.status).toBe(200);
+        expect(rPair.status, JSON.stringify(rPair.json)).toBe(200);
         const pairRes = rPair.json['result'] as Record<string, unknown>;
         const mainMs = Number(pairRes['timeSequenceId']);
         expect(mainMs).toBe(slotSec2 * 1000 + 998);
@@ -1248,7 +1568,7 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         const legTimes = legs.map(l => Number(l.transaction_time)).sort((a, b) => a - b);
         expect(legTimes).toEqual([slotSec2 * 1000 + 998, slotSec2 * 1000 + 999]);
 
-        console.log(`[Z02 s5 slot boundary] +998 hit=${ts998 - baseMs} spilloverMs=${tsSpill - baseMs} (next second +0) transfer legs=[${legTimes.map(t => t - slotSec2 * 1000).join(',')}]`);
+        console.log(`[Z02 s5 slot boundary] +998 hit=${ts998 - baseMs} spill=${tsSpill !== null ? `${tsSpill - baseMs}ms (next second +0)` : '205007 capacity boundary'} transfer legs=[${legTimes.map(t => t - slotSec2 * 1000).join(',')}]`);
         console.log(`[Z02] scenario 5 done in ${Date.now() - t0}ms`);
     }, 180000);
 
@@ -1855,7 +2175,14 @@ describe.skipIf(process.env['EBK_E2E'] !== '1')('Offline Sync E2E', () => {
         expect(voMacUp?.pictures).toBeDefined();
         expect(voMacUp?.pictures).toHaveLength(1);
         const histOriginalUrl = voMacUp?.pictures?.[0]?.originalUrl;
-        expect(histOriginalUrl).toBe(`${sim.url}/pictures/${encodeURIComponent(histPicId)}?token=server-generated`);
+        if (isDockerMode) {
+            // Real backend only derives media ?token= for NORMAL web sessions, never for API tokens.
+            const picUrl = new URL(must(histOriginalUrl, 'histOriginalUrl'));
+            expect(picUrl.pathname).toBe(`/pictures/${histPicId}.jpg`);
+            expect(picUrl.searchParams.get('token')).toBeNull();
+        } else {
+            expect(histOriginalUrl).toBe(`${sim.url}/pictures/${encodeURIComponent(histPicId)}?token=server-generated`);
+        }
 
         // Ensure 10-table convergence on full mirror (all mirror rows incl. historical tx & pictures).
         await pullAndApplyChanges(driver, phone.s3);
