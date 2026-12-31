@@ -269,12 +269,14 @@ export async function createCapacitorSqliteDriver(dbName: string = DEFAULT_OFFLI
     };
 
     const rawRun = async (sql: string, params?: SqlValue[]): Promise<void> => {
-        // Native plugin rejects on SQL failure; do not false-fail on `result.changes` shape variance.
-        await connection.run(sql, toPluginParams(params));
+        // Pass transaction=false so the plugin does NOT wrap each statement in its own
+        // begin/commitTransaction (which throws "Already in transaction" inside withTransaction).
+        // Single statements are atomic in SQLite; top-level calls are also serialized by mutex.
+        await connection.run(sql, toPluginParams(params), false);
     };
 
     const rawExec = async (sql: string): Promise<void> => {
-        await connection.execute(sql);
+        await connection.execute(sql, false);
     };
 
     const txFacade: SqliteTx = {

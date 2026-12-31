@@ -73,8 +73,8 @@ declare module '@capacitor-community/sqlite' {
         open(): Promise<void>;
         close(): Promise<void>;
         query(sql: string, params?: unknown[]): Promise<SQLiteQueryResult>;
-        run(sql: string, params?: unknown[]): Promise<SQLiteRunResult>;
-        execute(sql: string): Promise<SQLiteRunResult>;
+        run(sql: string, params?: unknown[], transaction?: boolean): Promise<SQLiteRunResult>;
+        execute(sql: string, transaction?: boolean): Promise<SQLiteRunResult>;
         beginTransaction(): Promise<unknown>;
         commitTransaction(): Promise<unknown>;
         rollbackTransaction(): Promise<unknown>;
