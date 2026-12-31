@@ -1,0 +1,8 @@
+state.db*
+*.db-shm
+*.db-wal
+*.local.yaml
+config.yaml
+inbox/
+*-rebuild-*
+sync-daemon
