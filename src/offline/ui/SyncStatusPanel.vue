@@ -519,10 +519,17 @@ defineExpose({ handleAction, buildActionForButton });
   box-sizing: border-box;
   font-size: 13px;
 }
-.ebk-panel-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.ebk-panel-title { margin: 0; font-size: 16px; font-weight: 600; }
+.ebk-panel-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 12px; }
+.ebk-panel-title { margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; }
 .ebk-close-btn {
-  min-height: 36px;
+  width: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  white-space: nowrap;
+  min-height: 32px;
   min-width: 56px;
   border: 1px solid rgba(128, 128, 128, 0.35);
   border-radius: 8px;

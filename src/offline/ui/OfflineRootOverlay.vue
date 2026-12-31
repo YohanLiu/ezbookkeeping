@@ -259,6 +259,7 @@ onUnmounted(() => {
 <style scoped>
 .ebk-sync-fab {
   display: inline-flex;
+  width: auto;
   align-items: center;
   gap: 6px;
   min-height: 36px;
