@@ -35,18 +35,18 @@ const (
 //     and payload_hash == FinalPayloadHash, and sets InFlightClaimed=true so C08
 //     does NOT call ClaimInFlight again (no release/reclaim window).
 type PreparedItem struct {
-	OutboxKey          string                 `json:"-"`
-	DeviceID           string                 `json:"deviceId"`
-	Seq                int64                  `json:"seq"`
+	OutboxKey          string                  `json:"-"`
+	DeviceID           string                  `json:"deviceId"`
+	Seq                int64                   `json:"seq"`
 	Envelope           protocol.OutboxEnvelope `json:"envelope"`
-	FinalPayload       []byte                 `json:"finalPayload"`
-	FinalPayloadHash   string                 `json:"finalPayloadHash"`
-	UploadedPictureIDs []string               `json:"uploadedPictureIds"`
-	LocalID            string                 `json:"localId"`
-	RelatedLocalID     *string                `json:"relatedLocalId"`
-	UTCOffsetMin       int                    `json:"utcOffsetMin"`
-	ReqTimeSec         int64                  `json:"reqTimeSec"`
-	InFlightClaimed    bool                   `json:"inFlightClaimed"`
+	FinalPayload       []byte                  `json:"finalPayload"`
+	FinalPayloadHash   string                  `json:"finalPayloadHash"`
+	UploadedPictureIDs []string                `json:"uploadedPictureIds"`
+	LocalID            string                  `json:"localId"`
+	RelatedLocalID     *string                 `json:"relatedLocalId"`
+	UTCOffsetMin       int                     `json:"utcOffsetMin"`
+	ReqTimeSec         int64                   `json:"reqTimeSec"`
+	InFlightClaimed    bool                    `json:"inFlightClaimed"`
 }
 
 // BuildFinalPayload builds the final transaction request JSON bytes and its

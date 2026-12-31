@@ -62,13 +62,13 @@ type c07PictureUnknownContext struct {
 //
 // Return contract (prep, resultState, err):
 //   - ("ready", err == nil): FinalPayload is ready for C08 ExecutePreparedBatch.
-//       * len(env.OfflinePictures) == 0: NO in_flight row was claimed/created by
-//         C07 and prep.InFlightClaimed == false; C08 claims in_flight itself.
-//       * len(env.OfflinePictures) > 0: C07 claimed in_flight and switched the
-//         SAME (device_id, seq) row atomically in one UPDATE to
-//         stage='transaction', state='posting', payload_json=string(FinalPayload),
-//         payload_hash=FinalPayloadHash. prep.InFlightClaimed == true so C08
-//         must NOT call ClaimInFlight again (it may POST FinalPayload directly).
+//   - len(env.OfflinePictures) == 0: NO in_flight row was claimed/created by
+//     C07 and prep.InFlightClaimed == false; C08 claims in_flight itself.
+//   - len(env.OfflinePictures) > 0: C07 claimed in_flight and switched the
+//     SAME (device_id, seq) row atomically in one UPDATE to
+//     stage='transaction', state='posting', payload_json=string(FinalPayload),
+//     payload_hash=FinalPayloadHash. prep.InFlightClaimed == true so C08
+//     must NOT call ClaimInFlight again (it may POST FinalPayload directly).
 //   - ("failed", err == nil): deterministic picture failure (staging 404, sha256
 //     mismatch, or UploadPicture OutcomeFailed). A failed replay_ledger row
 //     (code='picture_upload_rejected') and in_flight deletion were committed
