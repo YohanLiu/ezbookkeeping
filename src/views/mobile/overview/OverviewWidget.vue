@@ -38,12 +38,16 @@
                                                :date-type="widget.settings['dateRange'] as number"
                                                v-else-if="widget.type === OverviewWidgetType.PeriodNetIncomeAndSavingsRate" />
 
-    <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
-                                     :show-title="widget.settings['showTitle'] as boolean"
-                                     :date-type="widget.settings['dateRange'] as number"
-                                     :category-level="widget.settings['categoryLevel'] as string"
-                                     :item-count="widget.settings['itemCount'] as number"
-                                     v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking" />
+    <template v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking">
+        <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
+                                         :show-title="widget.settings['showTitle'] as boolean"
+                                         :date-type="widget.settings['dateRange'] as number"
+                                         :category-level="widget.settings['categoryLevel'] as string"
+                                         :item-count="widget.settings['itemCount'] as number" />
+        <f7-card class="offline-complex-widget-hint" content-padding v-if="offlineMode">
+            <small>离线模式下分类统计暂不在本地计算，请回网页版查看完整统计。</small>
+        </f7-card>
+    </template>
 
     <recent-transactions-widget :loading="loading" :editing="editing" :title="widgetTitle"
                                 :show-title="widget.settings['showTitle'] as boolean"
@@ -95,12 +99,15 @@ import AddTransactionButtonWidget from './widgets/AddTransactionButtonWidget.vue
 import ScheduledTransactionCalendarWidget from './widgets/ScheduledTransactionCalendarWidget.vue';
 
 import type { ColorValue } from '@/core/color.ts';
+import { isOfflineMode } from '@/offline/env.ts';
 import {
     type MobileOverviewWidgetLayout,
     OverviewWidgetType,
     MobileOverviewWidgetNavigationType,
     AddTransactionButtonDefaultAction
 } from '@/core/overview_layout.ts';
+
+const offlineMode = isOfflineMode();
 
 const props = defineProps<{
     widget: MobileOverviewWidgetLayout;

@@ -41,17 +41,21 @@
                                  :show-legend="widget.settings['showLegend'] as boolean"
                                  v-else-if="widget.type === OverviewWidgetType.IncomeExpenseTrend" />
 
-    <net-assets-trend-widget :loading="loading" :title="widgetTitle" :months="widget.settings['months'] as number"
-                             :smooth-curve="widget.settings['smoothCurve'] as boolean"
-                             :show-x-axis-labels="widget.settings['showXAxisLabels'] as boolean"
-                             :show-legend="widget.settings['showLegend'] as boolean"
-                             v-else-if="widget.type === OverviewWidgetType.NetAssetsTrend" />
+    <template v-else-if="widget.type === OverviewWidgetType.NetAssetsTrend">
+        <net-assets-trend-widget :loading="loading" :title="widgetTitle" :months="widget.settings['months'] as number"
+                                 :smooth-curve="widget.settings['smoothCurve'] as boolean"
+                                 :show-x-axis-labels="widget.settings['showXAxisLabels'] as boolean"
+                                 :show-legend="widget.settings['showLegend'] as boolean" />
+        <div class="text-caption text-medium-emphasis pa-2" v-if="offlineMode">离线模式下资产趋势暂不在本地计算，请回网页版查看完整统计。</div>
+    </template>
 
-    <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
-                                      :date-type="widget.settings['dateRange'] as number"
-                                      :category-level="widget.settings['categoryLevel'] as string"
-                                      :item-count="widget.settings['itemCount'] as number"
-                                      v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking" />
+    <template v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking">
+        <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
+                                          :date-type="widget.settings['dateRange'] as number"
+                                          :category-level="widget.settings['categoryLevel'] as string"
+                                          :item-count="widget.settings['itemCount'] as number" />
+        <div class="text-caption text-medium-emphasis pa-2" v-if="offlineMode">离线模式下分类统计暂不在本地计算，请回网页版查看完整统计。</div>
+    </template>
 
     <recent-transactions-widget :loading="loading" :editing="editing" :title="widgetTitle"
                                 :item-count="widget.settings['itemCount'] as number"
@@ -103,11 +107,14 @@ import TransactionCalendarHeatmapWidget from './widgets/TransactionCalendarHeatm
 import ScheduledTransactionCalendarWidget from './widgets/ScheduledTransactionCalendarWidget.vue';
 
 import { TransactionType } from '@/core/transaction.ts';
+import { isOfflineMode } from '@/offline/env.ts';
 import { TransactionCalendarHeatmapOutlierColorMode } from '@/core/chart.ts';
 import {
     type DesktopOverviewWidgetLayout,
     OverviewWidgetType
 } from '@/core/overview_layout.ts';
+
+const offlineMode = isOfflineMode();
 
 const props = defineProps<{
     widget: DesktopOverviewWidgetLayout;

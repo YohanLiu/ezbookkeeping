@@ -477,7 +477,7 @@ export const useOverviewStore = defineStore('overview', () => {
     function loadTransactionCategoryStatistics({ force, dateType }: { force: boolean, dateType: number }): Promise<TransactionStatisticResponse> {
         if (isOfflineMode()) {
             // Offline mode: short-circuit to empty data so the card renders its built-in empty state.
-            // Showing the hint text inside the card itself would require editing OverviewWidget.vue with extra authorization.
+            // OverviewWidget.vue shows the offline "view full report on web" hint above/below this card.
             let requestDateRange: StartEndTime = { startTime: 0, endTime: 0 };
 
             if (dateType === DateRange.ThisMonth.type) {
