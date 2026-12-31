@@ -10,6 +10,7 @@ import { isString, isObject } from './common.ts';
 import { isEnableApplicationLock } from './settings.ts';
 import { clearAllUserCaches } from './cache.ts';
 import logger from './logger.ts';
+import { isOfflineMode } from '@/offline/env.ts';
 
 const appLockSecretBaseStringPrefix: string = 'EBK_LOCK_SECRET_';
 
@@ -17,6 +18,14 @@ const tokenLocalStorageKey: string = 'ebk_user_token';
 const webauthnConfigLocalStorageKey: string = 'ebk_user_webauthn_config';
 const userInfoLocalStorageKey: string = 'ebk_user_info';
 const transactionDraftLocalStorageKey: string = 'ebk_user_draft_transaction';
+
+const offlineLocalSessionStorageKey: string = 'ebk_offline_local_session';
+
+export interface OfflineLocalSession {
+    readonly deviceId: string;
+    readonly userInfo?: Record<string, unknown>;
+    readonly createdAt: number;
+}
 
 const tokenSessionStorageKey: string = 'ebk_user_session_token';
 const encryptedTokenSessionStorageKey: string = 'ebk_user_session_encrypted_token';
@@ -38,11 +47,57 @@ function getDecryptedToken(encryptedToken: string, appLockState: ApplicationLock
     return bytes.toString(utf8);
 }
 
+export function saveOfflineLocalSession(info: { deviceId: string; userInfo?: Record<string, unknown> }): void {
+    const session: OfflineLocalSession = {
+        deviceId: info.deviceId,
+        ...(info.userInfo !== undefined ? { userInfo: info.userInfo } : {}),
+        createdAt: Date.now()
+    };
+
+    try {
+        localStorage.setItem(offlineLocalSessionStorageKey, JSON.stringify(session));
+    } catch {
+        logger.warn('failed to save offline local session');
+    }
+}
+
+export function getOfflineLocalSession(): OfflineLocalSession | null {
+    try {
+        const data = localStorage.getItem(offlineLocalSessionStorageKey);
+
+        if (!data) {
+            return null;
+        }
+
+        const parsed = JSON.parse(data) as OfflineLocalSession | null;
+
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.deviceId !== 'string') {
+            return null;
+        }
+
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+export function hasOfflineLocalSession(): boolean {
+    return getOfflineLocalSession() !== null;
+}
+
 export function isUserLogined(): boolean {
+    if (isOfflineMode()) {
+        return hasOfflineLocalSession();
+    }
+
     return !!localStorage.getItem(tokenLocalStorageKey);
 }
 
 export function isUserUnlocked(): boolean {
+    if (isOfflineMode()) {
+        return hasOfflineLocalSession();
+    }
+
     if (!isUserLogined()) {
         return false;
     }
@@ -176,6 +231,10 @@ export function isCorrectPinCode(pinCode: string): boolean {
 }
 
 export function getCurrentToken(): string | null {
+    if (isOfflineMode()) {
+        return null;
+    }
+
     if (isEnableApplicationLock()) {
         const usedEncryptedToken = sessionStorage.getItem(encryptedTokenSessionStorageKey);
         const currentEncryptedToken = localStorage.getItem(tokenLocalStorageKey);
@@ -252,6 +311,11 @@ export function clearWebAuthnConfig(): void {
 }
 
 export function getCurrentUserInfo(): UserBasicInfo | null {
+    if (isOfflineMode()) {
+        const session = getOfflineLocalSession();
+        return (session?.userInfo as UserBasicInfo | undefined) ?? null;
+    }
+
     const data = localStorage.getItem(userInfoLocalStorageKey);
 
     if (!data) {
@@ -334,6 +398,22 @@ export function clearCurrentSessionToken(): void {
 }
 
 export function clearCurrentTokenAndUserInfo(clearAppLockState: boolean): void {
+    if (isOfflineMode()) {
+        try {
+            localStorage.removeItem(offlineLocalSessionStorageKey);
+        } catch {
+            logger.warn('failed to clear offline local session');
+        }
+
+        try {
+            clearCurrentSessionToken();
+        } catch {
+            logger.warn('failed to clear session token cache');
+        }
+
+        return;
+    }
+
     clearAllUserCaches().catch(error => {
         logger.warn('failed to clear user caches', error);
     });
