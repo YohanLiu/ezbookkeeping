@@ -37,8 +37,7 @@
  */
 
 import { Capacitor } from '@capacitor/core';
-import { CapacitorSQLite } from '@capacitor-community/sqlite';
-import type { SQLiteDBConnection } from '@capacitor-community/sqlite';
+import { CapacitorSQLite, SQLiteConnection, SQLiteDBConnection } from '@capacitor-community/sqlite';
 import { Preferences } from '@capacitor/preferences';
 import { Network } from '@capacitor/network';
 import { Directory, Filesystem } from '@capacitor/filesystem';
@@ -181,49 +180,60 @@ function normalizeQueryRow(row: Record<string, unknown>): Record<string, unknown
  * Opens (or retrieves an already-registered) native SQLite connection and ensures it is open.
  * Resilient to repeated `createCapacitorSqliteDriver` calls for the same `dbName`.
  */
-async function openNativeConnection(dbName: string): Promise<SQLiteDBConnection> {
-    let connection: SQLiteDBConnection | null = null;
+// Single shared official SQLiteConnection manager for this WebView lifetime so its
+// internal _connectionDict is reused across driver creations.
+const sqliteManager = new SQLiteConnection(CapacitorSQLite);
 
-    try {
-        const existing = await CapacitorSQLite.isConnection({ database: dbName, readonly: false });
-        if (existing.result) {
-            connection = await CapacitorSQLite.retrieveConnection({ database: dbName, readonly: false });
-        }
-    } catch {
-        connection = null;
-    }
+function stripDbSuffix(name: string): string {
+    return name.endsWith('.db') ? name.slice(0, -3) : name;
+}
 
-    if (!connection) {
-        try {
-            connection = await CapacitorSQLite.createConnection({
-                database: dbName,
-                version: 1,
-                encrypted: false,
-                mode: 'no-encryption',
-                readonly: false
-            });
-        } catch (createErr) {
-            // Connection may already exist in the native pool even when isConnection check failed.
-            try {
-                connection = await CapacitorSQLite.retrieveConnection({ database: dbName, readonly: false });
-            } catch {
-                throw createErr;
-            }
-        }
-    }
-
+async function ensureNativeConnectionOpen(connection: SQLiteDBConnection): Promise<void> {
     try {
         await connection.open();
     } catch (openErr) {
-        // A retrieved handle may already be open; only fail if a real query cannot run.
+        // A retrieved/wrapped handle may already be open; only fail if a real query cannot run.
         try {
             await connection.query('SELECT 1 AS ok', []);
         } catch {
             throw openErr;
         }
     }
+}
 
-    return connection;
+async function openNativeConnection(dbName: string): Promise<SQLiteDBConnection> {
+    const cleanName = stripDbSuffix(dbName);
+
+    // 1) Reuse handle already registered in the shared manager's JS dictionary.
+    try {
+        const existing = await sqliteManager.isConnection(cleanName, false);
+        if (existing.result) {
+            const connection = await sqliteManager.retrieveConnection(cleanName, false);
+            if (connection) {
+                await ensureNativeConnectionOpen(connection);
+                return connection;
+            }
+        }
+    } catch {
+        // Fall through to create / native-pool fallback.
+    }
+
+    // 2) Create via official manager (registers SQLiteDBConnection in _connectionDict).
+    try {
+        const connection = await sqliteManager.createConnection(cleanName, false, 'no-encryption', 1, false);
+        await ensureNativeConnectionOpen(connection);
+        return connection;
+    } catch (createErr) {
+        // 3) Native pool already holds this connection (e.g. page reload reset JS _connectionDict
+        // while native pool survived): construct an official wrapper directly and open/reuse it.
+        try {
+            const fallback = new SQLiteDBConnection(cleanName, false, CapacitorSQLite);
+            await ensureNativeConnectionOpen(fallback);
+            return fallback;
+        } catch {
+            throw createErr;
+        }
+    }
 }
 
 /**
@@ -321,7 +331,12 @@ export async function createCapacitorSqliteDriver(dbName: string = DEFAULT_OFFLI
                     return;
                 }
                 closed = true;
-                await connection.close();
+                try {
+                    // Removes the connection from both native pool and manager _connectionDict.
+                    await sqliteManager.closeConnection(stripDbSuffix(dbName), false);
+                } catch {
+                    await connection.close();
+                }
             });
         }
     };

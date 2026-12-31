@@ -33,10 +33,10 @@ declare module '@capacitor/core' {
 declare module '@capacitor-community/sqlite' {
     export interface CreateConnectionOptions {
         database: string;
-        version: number;
-        encrypted: boolean;
-        mode: string;
-        readonly: boolean;
+        version?: number;
+        encrypted?: boolean;
+        mode?: string;
+        readonly?: boolean;
     }
 
     export interface RetrieveConnectionOptions {
@@ -67,22 +67,35 @@ declare module '@capacitor-community/sqlite' {
         changes?: SQLiteRunChanges;
     }
 
-    export interface SQLiteDBConnection {
+    // Matches official SQLiteDBConnection wrapper class (constructible via exported class).
+    export class SQLiteDBConnection {
+        constructor(dbName: string, readonly: boolean, sqlite: unknown);
         open(): Promise<void>;
         close(): Promise<void>;
         query(sql: string, params?: unknown[]): Promise<SQLiteQueryResult>;
         run(sql: string, params?: unknown[]): Promise<SQLiteRunResult>;
         execute(sql: string): Promise<SQLiteRunResult>;
-        beginTransaction(): Promise<void>;
-        commitTransaction(): Promise<void>;
-        rollbackTransaction(): Promise<void>;
-        isDBOpen?(): Promise<{ result?: boolean }>;
+        beginTransaction(): Promise<unknown>;
+        commitTransaction(): Promise<unknown>;
+        rollbackTransaction(): Promise<unknown>;
+        isDBOpen(): Promise<{ result?: boolean }>;
         getTables(tableNames?: string[]): Promise<{ values?: unknown[] }>;
     }
 
+    // Official SQLiteConnection manager class. Manages its own JS-side connection dict
+    // and returns real SQLiteDBConnection wrapper instances.
+    export class SQLiteConnection {
+        constructor(sqlite: unknown);
+        createConnection(database: string, encrypted: boolean, mode: string, version: number, readonly: boolean): Promise<SQLiteDBConnection>;
+        closeConnection(database: string, readonly: boolean): Promise<void>;
+        isConnection(database: string, readonly: boolean): Promise<{ result: boolean }>;
+        retrieveConnection(database: string, readonly: boolean): Promise<SQLiteDBConnection>;
+    }
+
+    // Raw native plugin proxy: createConnection resolves void on native bridge.
     export interface CapacitorSQLitePlugin {
-        createConnection(options: CreateConnectionOptions): Promise<SQLiteDBConnection>;
-        retrieveConnection(options: RetrieveConnectionOptions): Promise<SQLiteDBConnection>;
+        createConnection(options: CreateConnectionOptions): Promise<void>;
+        retrieveConnection(options: RetrieveConnectionOptions): Promise<void>;
         closeConnection(options: CloseConnectionOptions): Promise<void>;
         isConnection(options: IsConnectionOptions): Promise<{ result: boolean }>;
     }
