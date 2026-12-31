@@ -19,6 +19,17 @@ const SRC_DIR = resolve(__dirname, './src');
 const PUBLIC_DIR = resolve(__dirname, './public');
 const BUILD_DIR = resolve(__dirname, './dist',);
 
+const isOfflineBuild = process.env['EBK_OFFLINE'] === '1';
+const OFFLINE_CAPACITOR_PACKAGES = [
+    '@capacitor/core',
+    '@capacitor-community/sqlite',
+    '@capacitor/preferences',
+    '@capacitor/network',
+    '@capacitor/app',
+    '@capacitor/filesystem',
+    '@capacitor-community/secure-storage'
+];
+
 interface ThirdPartyDependenciesBuildOptions {
     outDir: string;
     reportFile: string;
@@ -260,7 +271,8 @@ export default defineConfig(environment => {
             __EZBOOKKEEPING_BUILD_COMMIT_HASH__: JSON.stringify(git.short(__dirname)),
             __EZBOOKKEEPING_CONTRIBUTORS__: JSON.stringify(contributorsFile),
             __EZBOOKKEEPING_LICENSE__: JSON.stringify(licenseContent),
-            __EZBOOKKEEPING_THIRD_PARTY_LICENSES__: thirdPartyLicenseContent
+            __EZBOOKKEEPING_THIRD_PARTY_LICENSES__: thirdPartyLicenseContent,
+            __EBK_OFFLINE__: JSON.stringify(isOfflineBuild)
         },
         plugins: [
             vue({
@@ -357,7 +369,8 @@ export default defineConfig(environment => {
                     buildPlugins: {
                         vite: dependencyCollector ? [dependencyCollector.plugin()] : []
                     }
-                }
+                },
+                disable: isOfflineBuild
             }),
             dependencyCollector?.verify,
             compressStaticFiles(buildDirectory)
@@ -395,7 +408,7 @@ export default defineConfig(environment => {
                 'safari16.4'
             ],
             minify: 'terser',
-            outDir: buildDirectory,
+            outDir: buildDirectory, // B03 reads build artifacts from this directory (default: <repo>/dist)
             sourcemap: false,
             assetsInlineLimit: 0,
             emptyOutDir: true,
@@ -542,6 +555,7 @@ export default defineConfig(environment => {
             alias: [
                 { find: '@', replacement: SRC_DIR },
                 { find: /^vue$/, replacement: resolve(__dirname, 'node_modules/vue/dist/vue.runtime.esm-bundler.js') },
+                ...(isOfflineBuild ? OFFLINE_CAPACITOR_PACKAGES.map(pkg => ({ find: pkg, replacement: resolve(__dirname, 'android-app/node_modules', pkg) })) : []),
             ],
         },
         server: {
