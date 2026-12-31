@@ -70,6 +70,7 @@ import { getFinalAccountIdsByFilteredAccountIds } from '@/lib/account.ts';
 import { getFinalCategoryIdsByFilteredCategoryIds } from '@/lib/category.ts';
 import services, { type ApiResponsePromise } from '@/lib/services.ts';
 import logger from '@/lib/logger.ts';
+import { isOfflineMode } from '@/offline/env.ts';
 
 interface TransactionDataRange extends Record<TransactionAmountsRequestType, WritableStartEndTime> {
     today: {
@@ -474,6 +475,29 @@ export const useOverviewStore = defineStore('overview', () => {
     }
 
     function loadTransactionCategoryStatistics({ force, dateType }: { force: boolean, dateType: number }): Promise<TransactionStatisticResponse> {
+        if (isOfflineMode()) {
+            // Offline mode: short-circuit to empty data so the card renders its built-in empty state.
+            // Showing the hint text inside the card itself would require editing OverviewWidget.vue with extra authorization.
+            let requestDateRange: StartEndTime = { startTime: 0, endTime: 0 };
+
+            if (dateType === DateRange.ThisMonth.type) {
+                requestDateRange = transactionDataRange.value.thisMonth;
+            } else if (dateType === DateRange.ThisYear.type) {
+                requestDateRange = transactionDataRange.value.thisYear;
+            }
+
+            const emptyResult: TransactionStatisticResponse = {
+                startTime: requestDateRange.startTime,
+                endTime: requestDateRange.endTime,
+                items: []
+            };
+
+            transactionCategoryStatisticsData.value[dateType] = emptyResult;
+            transactionCategoryStatisticsStateInvalid.value[dateType] = false;
+
+            return Promise.resolve(emptyResult);
+        }
+
         if (transactionDataRange.value.today.startTime !== getTodayFirstUnixTime()) {
             updateTransactionDateRange();
             transactionCategoryStatisticsData.value = {};
@@ -539,6 +563,16 @@ export const useOverviewStore = defineStore('overview', () => {
     }
 
     function loadTransactionAssetTrends({ force, months }: { force: boolean, months: number }): Promise<TransactionStatisticAssetTrendsResponseItem[]> {
+        if (isOfflineMode()) {
+            // Offline mode: short-circuit to empty data so the card renders its built-in empty state.
+            const emptyResult: TransactionStatisticAssetTrendsResponseItem[] = [];
+
+            transactionAssetTrendsData.value = emptyResult;
+            transactionAssetTrendsStateInvalid.value = false;
+
+            return Promise.resolve(emptyResult);
+        }
+
         if (!force && !transactionAssetTrendsStateInvalid.value) {
             return Promise.resolve(transactionAssetTrendsData.value);
         }
