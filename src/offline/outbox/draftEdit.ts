@@ -408,16 +408,19 @@ export async function modifyLocalDraft(
         }
 
         // 4. Rewrite tags on main leg X1 with fresh negative tag_index_ids.
-        await tx.run('DELETE FROM "transaction_tag_index" WHERE "transaction_id" = ?', [localId]);
+        // Allocate before deleting old rows so MIN(tag_index_id)-1 never reuses deleted IDs.
         const rawTagIds: string[] = Array.isArray(req.tagIds) ? req.tagIds : [];
         const tagIds = Array.from(new Set(rawTagIds));
-        if (tagIds.length > 0) {
-            const tagIndexIds = await nextNegativeIds(
+        const tagIndexIds = tagIds.length > 0
+            ? await nextNegativeIds(
                 tx,
                 'transaction_tag_index',
                 'tag_index_id',
                 tagIds.length
-            );
+            )
+            : [];
+        await tx.run('DELETE FROM "transaction_tag_index" WHERE "transaction_id" = ?', [localId]);
+        if (tagIds.length > 0) {
             const tagRows = buildLocalTagIndexRows({
                 tagIndexIds,
                 tagIds,
