@@ -230,6 +230,7 @@ import {
 } from './datetime.ts';
 import { getBasePath } from './web.ts';
 import logger from './logger.ts';
+import { wrapOfflineServices } from '@/offline/adapter/route.ts';
 
 interface ApiRequestConfig extends AxiosRequestConfig {
     readonly headers: AxiosRequestHeaders;
@@ -317,7 +318,7 @@ axios.interceptors.response.use(response => {
     return Promise.reject(error);
 });
 
-export default {
+const baseServices = {
     setLocale: (locale: string) => {
         axios.defaults.headers.common['Accept-Language'] = locale;
     },
@@ -1053,3 +1054,5 @@ export default {
         return `${window.location.origin}${getBasePath()}${BASE_AMAP_API_PROXY_URL_PATH}`;
     }
 };
+
+export default wrapOfflineServices(baseServices);
