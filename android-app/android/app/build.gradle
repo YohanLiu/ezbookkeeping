@@ -1,5 +1,11 @@
 apply plugin: 'com.android.application'
 
+def keystorePropertiesFile = file(System.getenv("EBK_KEYSTORE_PROPERTIES") ?: "${System.getProperty('user.home')}/.config/ebk-sync/android-keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
 android {
     namespace "dev.yohan.ezbookkeeping"
     compileSdk rootProject.ext.compileSdkVersion
@@ -16,9 +22,30 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            release {
+                def storeFilePath = keystoreProperties['storeFile'] as String
+                def resolvedStoreFile = new File(storeFilePath)
+                if (!resolvedStoreFile.isAbsolute()) {
+                    resolvedStoreFile = new File(keystorePropertiesFile.parentFile, storeFilePath)
+                }
+                storeFile resolvedStoreFile
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig null
+                logger.warn("未配置 release keystore，生成未签名 release APK")
+            }
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
