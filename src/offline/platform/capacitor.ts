@@ -142,6 +142,16 @@ function toPluginParams(params?: SqlValue[]): unknown[] {
         if (typeof (param as unknown) === 'boolean') {
             return (param as unknown as boolean) ? 1 : 0;
         }
+        if (ArrayBuffer.isView(param)) {
+            // Capacitor JSON bridge turns Uint8Array into {"0":...} which native rejects
+            // with "No value for type". Native UtilsSQLite expects Buffer JSON shape.
+            const bytes = new Uint8Array(param.buffer, param.byteOffset, param.byteLength);
+            return { type: 'Buffer', data: Array.from(bytes) };
+        }
+        const raw = param as unknown;
+        if (raw instanceof ArrayBuffer) {
+            return { type: 'Buffer', data: Array.from(new Uint8Array(raw)) };
+        }
         return param;
     });
 }
