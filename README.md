@@ -1,4 +1,7 @@
 # ezBookkeeping
+
+> **本分支说明**：本 fork 的 `android` 分支增加了「Android 离线优先记账 + Mac 后台同步守护进程 + 七牛私有桶同步」功能。
+> 新功能介绍见 [README.android.md](README.android.md)；**从零搭建与使用手册**见 [docs/android-offline-deployment.md](docs/android-offline-deployment.md)。
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/mayswind/ezbookkeeping/blob/master/LICENSE)
 [![Latest Release](https://img.shields.io/github/release/mayswind/ezbookkeeping.svg?style=flat)](https://github.com/mayswind/ezbookkeeping/releases)
 [![Latest Build](https://img.shields.io/github/actions/workflow/status/mayswind/ezbookkeeping/build-snapshot.yml?branch=main)](https://github.com/mayswind/ezbookkeeping/actions)

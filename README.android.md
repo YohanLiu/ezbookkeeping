@@ -1,0 +1,80 @@
+# ezBookkeeping Android 本地优先 + 混合模式同步（`android` 分支）
+
+本文件说明本 fork `android` 分支新增的「**离线优先安卓客户端 + Mac 同步守护进程（`sync-daemon`）+ 七牛 S3 私有桶中继**」功能。
+
+> **想从零把整套环境搭起来？请直接看部署与使用手册：[`docs/android-offline-deployment.md`](docs/android-offline-deployment.md)**（七牛私有桶/IAM/CORS 配置、`sync-daemon` 常驻部署、APK 打包签名与安装、手机配置导入、故障排查一应俱全）。
+
+## 1. 这套功能是什么
+
+在保持上游网页版（PWA）与后端行为不变的前提下，为 Android 手机增加一套**断网也能完整记账**的能力：
+
+- **本地优先**：账目、账户、分类、标签、余额直接读写手机本地的原生 SQLite（`Capacitor SQLite`），冷启动无需等待网络，飞行模式可用。
+- **离线草稿改删（D26）**：本地新建流水先落在本地临时负数 ID 行并进入 `outbox` 队列；在尚未推送到 Mac 前（`pending` 且 `pushed_once=0`）可直接在本地修改/删除。推走后锁定本地改删，避免双写冲突。
+- **Mac 做唯一写生产库的入口**：`sync-daemon` 常驻运行在 macOS 上，通过官方 REST API（带 `X-Timezone-Offset` 和 API Token）把桶里的 `outbox` 串行回放到生产后端，**绝不直接写生产 SQLite**。
+- **安全回放红线**：4xx 带 JSON `errorCode` 判确定性失败 `failed`；5xx、超时、断连、EOF 一律判 **`unknown` 且绝不自动重 POST**，转入 D14 快照只读核查 / 候选挂起（`hold`）与人工结案流程，杜绝重复入账。
+- **S3 私有桶中继**：手机与 Mac 之间通过七牛 Kodo 的 S3 接口（SigV4 签名、path-style）交换 `outbox/`、`acks/`、`confirm/`、`changes/` 批次与快照 `bootstrap`，桶内数据保持私有桶 ACL 保护。
+- **图片支持**：离线选图存手机私有目录并生成 sha256，先 PUT 暂存图片到 `staging_pictures/` 再推信封；历史图片在 Mac 可达且有会话时从后端 `originalUrl` 拉取，断网走本地缓存/占位。
+- **灾难与幂等保护**：`clientSessionId` 持久化幂等去重、`epoch` 灾难隔离（情形 A/B/C 恢复）、`seq` 高水位重算、`MODIFY_BALANCE` 时间冲突顺延建议、daemon 每日状态库 gzip 备份到私有桶。
+
+## 2. 分支与仓库关系
+
+| 分支 / 远端 | 指向 | 用途 |
+|---|---|---|
+| `android`（开发主分支） | `origin/android`（本 fork 仓库） | 日常所有开发与功能合入都在这里，PR 目标分支请选 `android` |
+| `main`（本地） | `upstream/main`（上游原仓库 `mayswind/ezbookkeeping`） | 跟踪上游官方主分支，用于定期把上游更新合入 `android` |
+| `upstream` 远端 | 上游原仓库 | 已配置 `no-push` 禁止推送，防止误推到原作者仓库 |
+
+> 注意：本 fork 在 GitHub 上的默认分支仍是 `main`，提 PR 时**务必确认 base 分支选 `android`**。
+
+### 对上游老文件的改动范围
+为便于后续合并上游 `main`，改动保持最小收口：
+- 原有核心入口文件小改：`vite.config.ts`、`src/lib/services.ts`、`src/lib/userstate.ts`、`src/stores/overview.ts`、`src/MobileApp.vue`。
+- 另外 `src/views/mobile/overview/OverviewWidget.vue` 与 `src/views/desktop/overview/OverviewWidget.vue` 在获得授权后加了离线「请回网页版查看完整统计」提示（commit `e48f1589`），`SyncStatusPanel.vue` / `OfflineRootOverlay.vue` 修了一个全局按钮宽度兼容（commit `5c5e7479`）。
+- `src/stores/transaction.ts`、路由、`package.json`/`package-lock.json`、后端 `pkg/`、根 `go.mod`/`go.sum` 均保持零改动。
+
+## 3. 目录速览
+
+| 路径 | 内容 |
+|---|---|
+| `src/offline/` | 前端离线核心：`db/`（迁移与编解码）、`repo/`（本地 VO 与余额）、`outbox/`（本地队列与草稿改删/重试）、`sync/`（S3 客户端、bootstrap、增量应用、ack、epoch 恢复、引擎）、`adapter/`（本地路由替换上游 API）、`platform/`（Capacitor 原生桥封装）与 `ui/`（首次导入引导、悬浮同步状态面板） |
+| `android-app/` | 独立 npm 包的 Capacitor 7 安卓壳（根 `package.json` 零改动）、原生 `android/` 工程、打包/安装/静态核验脚本 `scripts/` |
+| `sync-daemon/` | 独立 Go module：`cmd/sync-daemon`（正式守护进程）、`cmd/fake-s3`（联调 S3 模拟服务）、`internal/`（回放、changes 发布、快照 Online Backup/VACUUM、幂等账本、状态 HTTP 服务）、`scripts/`（Docker E2E、脱敏扫描） |
+| `docs/android-offline-deployment.md` | **从零部署与日常使用手册（推荐先读）** |
+| `plans/2026-12-android-offline-sync.md` | 设计稿 v11 原文 |
+| `plans/2026-12-android-offline-sync-spike.md` | P03/P05/P06 真桶与写接口脱敏 spike 报告，以及真机验收补充结论 |
+| `task/2026-12-android-offline-sync-tasks.md` | 66 个任务拆分与 P1 验收追踪表（§4 位于文件底部，当前 45/45 全部通过） |
+
+## 4. 常用开发与验证命令
+
+前置环境：Node 22+、Go（支持 cgo，macOS 需 Xcode Command Line Tools）、JDK 21、Android SDK（platform 35 / build-tools）。
+
+```bash
+# 前端离线模块单测与类型检查（仓库根目录）
+npx vitest run src/offline
+npx vue-tsc --noEmit
+
+# daemon Go 全量单测（默认单测不触网、不碰生产容器）
+cd sync-daemon && go test ./... && cd ..
+
+# 构建并签名 release APK（默认读取 ~/.config/ebk-sync/android-keystore.properties，可用 EBK_KEYSTORE_PROPERTIES 覆盖）
+bash android-app/scripts/make-apk.sh
+
+# 安装 APK 到指定真机（多设备时务必用 ANDROID_SERIAL 指定，避免误装模拟器）
+ANDROID_SERIAL=<手机序列号> bash android-app/scripts/install-apk.sh
+
+# 静态核验 + 冷启动冒烟（脚本会安装并拉起当前连接的设备，多设备时请配合目标选择）
+bash android-app/scripts/verify-apk.sh
+
+# 公开仓库脱敏扫描
+bash sync-daemon/scripts/check-privacy.sh
+```
+
+### 构建产物说明
+- 离线 App 使用 `EBK_OFFLINE=1` 构建移动版前端，产物输出到 `android-app/www/` 并由 Capacitor 打进 APK，**不注册 Service Worker**，不请求远端首页。
+- 普通网页版构建（不带 `EBK_OFFLINE=1`）会在模块解析前用 Vite 插件把 `src/offline/platform/capacitor.ts` 替换为抛错桩，保证网页版 `dist/` 内不含任何 Capacitor 原生桥代码。
+
+## 5. 安全与隐私红线
+
+- **不要**把七牛 AK/SK、桶名、API Token、含密钥的导入 JSON 或二维码截图发到公开仓库或群聊。手机导入完成后，及时删除 Download 目录里的明文配置 JSON（密钥已在 App 的 SecureStore 中持久保存）。
+- 生产数据库只读使用 SQLite Online Backup（失败回退 `VACUUM INTO`）生成快照，**绝不直接修改生产 DB 文件、不删 `-journal`、不为了同步随意重启生产容器**。
+- 任何写接口 spike / E2E 测试只能打**独立的临时 Docker 测试容器**（非生产端口），绝不能打生产容器端口。

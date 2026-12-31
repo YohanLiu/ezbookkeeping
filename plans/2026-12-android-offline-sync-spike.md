@@ -39,7 +39,7 @@
 4. **手动备份规范**：生产库快照先本地 Online Backup + `integrity_check` 通过后，gzip 上传至私有桶 `backup/manual-<YYYYMMDD-HHMMSS>.db.gz`（与同步协议根前缀隔离），下载回校 sha256 确认可用。
 
 ### 2.2 建议调整的参数 / 工程策略（供 yohan 拍板是否立项改动）
-- **【建议 1】Online Backup 遇 BUSY 回退 `VACUUM INTO`（对应 §9.2）**：
+- **【已采纳并实现（commit `23cbbb3c`）】Online Backup 遇 BUSY 回退 `VACUUM INTO`（原「建议 1」）：**
   - 现状：压测中不间断持续写下 Online Backup 因 3s `backupStallLimit` 连续 6/6 超时失败，`VACUUM INTO` 6/6 成功（中位 129ms）。
   - 建议：保持 **Online Backup 为首选**（非持续写的正常记账场景本日已多次一次成功，且目标库统一显式重置为 `journal_mode=DELETE` 无副作用），但当 daemon 快照返回 BUSY/stall 超时时，**本轮立即回退执行一次 `VACUUM INTO`（或下一次轮询优先重试一次 Online Backup 失败后再回退）**；仍失败才按现方案“跳过本轮、下轮再试”。同时把 cron 间隔下限 `>=300s` 保持不变，避免高频快照加重后端锁竞争。此项若采纳需改动 `sync-daemon/internal/snapshot/backup.go` 或调用方快照封装（属新增代码任务，本次 P06 报告不擅自改实现）。
 - **【建议 2】D14 / 快照一致性口径**：压测与单测均已证明静止源上 Online Backup 快照与 `VACUUM INTO` 快照的核心表行数完全一致，因此无论用哪种快照方式，后续逐表主键行哈希 diff 与 D14 读回逻辑无需改动。
@@ -63,3 +63,16 @@
 5. **回填去重返回体细节（§9.2 / D14 读回）**：补充“同一 `clientSessionId` 去重重放时 HTTP 200 返回同主腿 ID，但 `result.notes` 字段缺省不返回，`tagIds` 取自本次请求；去重表为后端内存 go-cache，容器重启即失效”。
 6. **（待 yohan 拍板是否采纳）回填 §9.2 快照备选策略**：补充“Online Backup 因持续写 BUSY 超过 stall 上限（当前 3s）失败时，回退 `VACUUM INTO` 再试一次”的备选触发条件（压测依据见 §1 表第 6 行）。
 7. **#35 首次配置导入方式范围确认（2026-12-31 yohan 已拍板）**：不实现手机摄像头扫码解码导入；首次配置采用已实现的「粘贴配置文本 / 文件导入」（密钥写入 SecureStore），摄像头扫码不作为 P1 必过项。方案 §相关扫码描述可按此范围裁剪回填。
+
+---
+
+## 4. 真机与正式运行补充记录（P06 后补充，2026-12-31 ~ 2027-01-01）
+
+- **WebView CORS 必需**：桶未开 CORS 时手机 `fetch`（origin `https://localhost`）预检返回 403（`CORS is not enabled`）报 `Failed to fetch`。已为桶配置 `AllowedOrigin=https://localhost`（及 `capacitor://localhost`）、`Methods=GET/PUT/HEAD/POST/DELETE`（不含 OPTIONS）、白名单头 `authorization, content-type, content-md5, if-match, if-none-match, x-amz-*` 后，预检 HTTP 200，手机 bootstrap 与同步链路全通。`PutBucketCORS` 需带签名 `Content-MD5` 头，亦可在控制台直接配。
+- **真机（vivo Android 16）原生 SQLite 桥 4 处实测修复**：
+  1. `485ddf19`：官方 `CapacitorSQLite.createConnection` 只返回 `void`，改用共享单例 `SQLiteConnection` 管理类与 `SQLiteDBConnection` 句柄（`close` 用 `closeConnection`），修复 `Connection ebk_offline already exists`；同步修正自定义 d.ts。
+  2. `0a973909`：`run`/`execute` 默认 `transaction=true` 与外层事务冲突，统一传 `false`，修复 `Already in transaction`。
+  3. `da7b77ea`：`toPluginParams` 将 `integer[]` 字节参数按原生要求的 `{type:'Buffer', data:[...]}` 传输（BLOB 列），修复 `No value for type`；查询 BLOB 返回字节数组由 `normalizeQueryCell` 转 `Uint8Array`，真机探针 4/4 通过（大整数 ID 与含 NUL/中文/emoji BLOB 往返无损）。
+  4. `1e4e4eb4`：兼容未建 `transaction_notes` 表（备注功能未启用/旧 schema）的生产库快照读取，修复导出 bootstrap 失败。
+- **UI 样式**：`5c5e7479`覆盖 Framework7 全局 `button{width:100%}` 对悬浮球与关闭按钮的撑宽。
+- **回退上线与正式部署**：`23cbbb3c` 回退逻辑已上线本机 daemon；正式环境使用前缀 `ebk-sync/v1`、macOS LaunchAgent（label `com.yohan.ebk-sync-daemon`）`--loop` 常驻自启运行。完整从零部署步骤、CORS 配置与故障排查见 `README.android.md` 与 `docs/android-offline-deployment.md`。

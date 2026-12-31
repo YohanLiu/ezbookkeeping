@@ -1861,6 +1861,8 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 
 ---
 
+> 附记（2027-01-01）：P1 验收后另落地了悬浮球/关闭按钮宽度修复（`5c5e7479`）、Online Backup 失败回退 `VACUUM INTO`（`23cbbb3c`）与真机桥修复（`485ddf19`/`0a973909`/`da7b77ea`）及可选备注表兼容（`1e4e4eb4`），并已完成正式 `sync-daemon` LaunchAgent 常驻部署。新功能说明见根目录 `README.android.md`，从零部署手册见 `docs/android-offline-deployment.md`。
+
 ## 5. 推荐起步顺序与里程碑速览
 
 - **立即可并行开工（不等七牛桶配置）**：`P01`（装依赖与 Go、建 `go.mod`/忽略规则）→ 完成后同时铺开 **A01、A02、A24、C01、C03、C05、P04**（这 7 个任务文件完全不相交且只依赖 P01，可挑 3–4 个并行）；随后 `B01`/`B02`（Capacitor 壳与 SDK/JDK21 准备）、`P02`/`C02`/`C04`、前端 `A03`→`A04`/`A05` 顺着 DAG 推进。
