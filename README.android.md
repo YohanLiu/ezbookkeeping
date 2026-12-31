@@ -95,3 +95,47 @@ bash sync-daemon/scripts/check-privacy.sh
 补充提醒：
 - **Mac 关机或睡眠时也不会丢账**：手机先写本地 SQLite；手机有公网时可先把任务上传到七牛桶里暂存，Mac 醒来后由 daemon 下一轮自动回放入账（持久化幂等账本与 `clientSessionId` 防重复入账）。前提是**不要在还没同步上桶前卸载 App 或清除应用数据**。
 - 出门在外使用网页版时，Tailscale 隧道本身已加密；若改用公网反向代理暴露后端，则务必配置 **HTTPS** 保护密码与 Token。
+
+
+## 7. 网页版（手机浏览器）与离线 App 功能适配对照
+
+> 对照依据：本地路由白名单 `src/offline/adapter/routeTable.ts`（截至最新代码）。前端共 138 个 service 方法，本地有真实实现的为 **16 个读 + 5 个交易/图片写 = 21 个**，另有 `setLocale` 直接透传。其余分为两类处理：
+> - **静默显示为空（`silentReadFallback`）**：21 个以 `get`/`query` 开头的未镜像查询方法，本地拒绝并带 `silent` 标记（不弹报错 toast），页面显示空图表/空列表。
+> - **本地拦截（`blocked`）**：95 个其余写/管理方法，不发网络请求，弹提示「本地模式不支持…请到网页版操作」（批量操作提示「本地模式不支持批量修改/删除，请到网页版操作」），错误码 `OFFLINE_WRITE_UNSUPPORTED`。
+
+### 7.1 日常高频差异一览
+
+| 功能 | 网页版（手机浏览器） | 离线安卓 App 现状 |
+|---|---|---|
+| 分类统计饼图/条形图、收支趋势、资产趋势 | 完整可看 | 本地未计算，静默显示「没有数据」（`getTransactionStatistics` / `getTransactionStatisticsTrends` / `getTransactionStatisticsAssetTrends` 属静默空） |
+| 计划交易（本月计划交易展示） | 按计划正常生成显示 | 模板可读/可用于建账，但「本月计划交易」`getScheduledTransactionsInMonth` 本地返回空数组 |
+| 汇率与多币种自动折算 | 可拉最新汇率、自定义改汇率 | 仅按本地已有汇率/本币口径做基础汇总；`getLatestExchangeRates` 静默空，自定义汇率改删被拦截。汇率表不在 10 张同步镜像表内，网页版改汇率后不会经 changes 自动下发到手机 |
+| 账户管理（新增/改名/删除/隐藏/调序） | 全部可用 | 只读查看账户；所有写账户方法被本地拦截 |
+| 分类、标签、标签组的新建/改名/隐藏/删除/移动 | 全部可用 | 只读查看和使用已有项；所有增改删写方法被本地拦截（`getTransactionCategory` 等单条查询为静默空，不影响列表渲染） |
+| 交易模板的新增/修改/隐藏/删除/移动 | 全部可用 | 只能查看和选用已有模板，写操作全部拦截 |
+
+### 7.2 交易修改边界与批量操作
+
+- **本地改删仅限未推送草稿**：`modifyTransaction` / `deleteTransaction` 仅对 `status='pending'` 且 `pushed_once=0` 的本地草稿执行本地修改/删除；一旦推送过（`pushed_once=1`）或已入账，本地直接拒绝（D26 防冲突约束）。网页版不受此限制。
+- **批量操作全部未适配**：批量改分类、批量改账户、批量增/删/清标签、批量删除、跨账户批量转移流水全部拦截并提示到网页版操作。
+- **交易建账/传图本地可用**：单笔收支/转账创建（含离线选图本地暂存池、`uploadTransactionPicture` / `removeUnusedTransactionPicture` 本地处理）正常走本地路由；重复图片清理仅作用于本地未关联图片池。
+
+### 7.3 批量工具、报表与其他高级功能
+
+- **账单导入未适配**：文件解析（`parseImportCustomFile` / `parseImportTransaction`）、执行导入（`importTransactions`）、导入进度查询、导入预设增删改全部不支持；离线只能逐笔记账。
+- **全量流水接口与导出未适配**：`getAllTransactions` 属静默空；`getExportedUserData`（导出全部数据）静默空。CSV/全量导出需在网页版完成。
+- **对账功能部分可用**：未对账笔数（`getUnreconciledTransactionCounts`）本地可用；但对账区间报表（`getReconciliationStatements`）静默空，更新最后对账时间（`updateAccountLastReconciledTime`）被拦截。
+- **AI 记账与 AI 洞察未适配**：文本/小票图片识别（`recognizeTransactionText` / `recognizeReceiptImage`）被拦截；AI 洞察列表/详情（`getAllExplorations` / `getExploration` 及写操作）均为空/拦截。
+- **账户与系统设置未适配**：修改资料/头像、修改应用偏好设置、开启/关闭 2FA、生成/吊销 API/MCP Token、第三方账号绑定解绑等写操作全部拦截（本地使用离线会话，无需网页登录）。
+- **自定义图标**：查看已有自定义图标（`getAllUserCustomIcons`）正常；上传、移动排序、删除自定义图标被拦截。
+- **地图选点未适配**：地图瓦片/脚本/代理地址生成类接口被拦截，记账编辑页地图选点离线不可用（已同步的经纬度数值保留在库中）。
+- **清空数据操作保护性禁用**：`clearAllData` / `clearAllTransactions` / `clearAllTransactionsOfAccount` 被拦截（防止在本地误触发全量清空）。
+
+### 7.4 为什么这样裁剪 & 后续可扩展方向
+
+- **设计原则（P1 口径）**：「手机只写单笔流水，不改基础资料结构（账户/分类/标签/模板）」，因为流水回放容易靠 `clientSessionId` 与账本保证幂等，基础资料结构修改牵涉服务端 ID 映射与多设备冲突合并，风险高。
+- **适合优先补的低成本只读增强（纯本地 SQL，风险低）**：
+  1. 分类统计（饼图/条形图）+ 收支趋势（本地 `GROUP BY` 聚合即可）；
+  2. 本月计划交易本地推算（本地 `transaction_template` 已有数据）；
+  3. 本地全量流水查询与导出 CSV（写到手机私有/下载目录）。
+- **写类基础资料（账户/分类/标签/模板改删）**：若未来放开，需要在 `outbox`/daemon 回放器中新增对应操作类型及幂等与冲突协议设计，不能简单放开拦截了事。
