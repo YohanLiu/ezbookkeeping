@@ -1755,11 +1755,11 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 
 | # | 验收项（对应方案 §5） | 主要验证任务 | 通过 | 证据摘要 |
 |---|---|---|---|---|
-| 1 | 任务 1 生产库 Online Backup 快照手动上传七牛私有桶并下载校验完整性；生产容器不停机不重启 | P03 | [ ] | 未执行 P03 真七牛上传与下载回校；仅有 Z04 旁证：Docker E2E 前后生产容器 ezbookkeeping StartedAt 均为 2026-12-27T08:12:17.229846459Z 未重启。 |
-| 2 | 任务 2 独立测试容器 HTTP spike：时区头/4xx 确定性 vs 500 unknown 分类、图片 API Token 上传、同秒槽位与 D14 读回；测试库副本无孤儿 `transaction_id=0` 图（除超时设计内候选） | P05, P06 | [ ] | 未执行 P05 独立写接口专项 spike，且 plans/ 下无 P06 脱敏 spike 报告。部分旁证：Z04 Docker 官方后端 Z02 8/8、Z03 12/12 通过，含 s5 槽位边界与 Z03 2d 传图超时 transaction_id=0 清理。 |
-| 3 | 任务 3 七牛 S3 真桶 spike（SigV4、path-style、`list-type=2` 全分页/`start-after`、覆盖写、DELETE 幂等、跨桶 403、无建桶权限）与 Bucket Policy 最小权限核对，结论落脱敏报告 | P03, P06 | [ ] | 未执行 P03 真七牛桶 SigV4/跨桶 403/最小权限 Bucket Policy 实测与 P06 报告。仅本地/假桶证据：Go internal/s3 TestSigV4KnownVectors、TestListObjectsThreePagesPaginationAndEncoding 与 s3Client.test.ts（29 项，含跨语言 SigV4 向量）通过。 |
+| 1 | 任务 1 生产库 Online Backup 快照手动上传七牛私有桶并下载校验完整性；生产容器不停机不重启 | P03 | [x] | 已执行 P03 TestProductionManualBackupUpload PASS（2026-12-31）：生产库 Online Backup + integrity_check=ok 后 gzip 上传至私有桶 `backup/manual-20261231-230612.db.gz`，下载解压 sha256 一致、integrity_check=ok；生产容器 StartedAt 前后均为 2026-12-27T08:12:17.229846459Z 未重启。结论已落 P06 报告 §1/§2.1。 |
+| 2 | 任务 2 独立测试容器 HTTP spike：时区头/4xx 确定性 vs 500 unknown 分类、图片 API Token 上传、同秒槽位与 D14 读回；测试库副本无孤儿 `transaction_id=0` 图（除超时设计内候选） | P05, P06 | [x] | 已执行 P05 TestSpikeBackend PASS（独立临时容器 127.0.0.1:18081，临时目录用后即毁，生产容器 StartedAt 未变）：时区头缺失 400/200008、4xx JSON errorCode 全判 failed 且 0 残留、500（含 JSON errorCode）与上传超时归 unknown 且不自动重试、MODIFY_BALANCE 205010/205028 与 floor+1 顺延、同秒槽位 500→unknown、传图关联无 tx=0 残留（除设计内超时候选，测得 1 个候选）全通过；P06 脱敏报告已生成于 `plans/2026-12-android-offline-sync-spike.md`。 |
+| 3 | 任务 3 七牛 S3 真桶 spike（SigV4、path-style、`list-type=2` 全分页/`start-after`、覆盖写、DELETE 幂等、跨桶 403、无建桶权限）与 Bucket Policy 最小权限核对，结论落脱敏报告 | P03, P06 | [x] | 已执行 P03 真桶实测：SigV4 path-style、覆盖写、list-type=2 全分页与 start-after、DELETE 204 幂等、测试前缀自造 key 全部清理无残留、代码无 CreateBucket/HeadBucket 均通过；跨桶隔离以只读 LIST 跨桶探针实测返回 403 AccessDenied 证实（对另一桶不存在 key 的 GET 返回 404 属 S3 无 ListBucket 权限时的防探测语义，详见 P06 报告 §1）；IAM 子用户密钥（非主账号）+ 最小权限生效。结论落 P06 报告。 |
 | 4 | 飞行模式离线冷启动：杀进程后重开本地全量账目/余额/分类/标签在 10 秒内加载，Σ 与重算口径一致，0 toast、0 未捕获 rejection | U03, U07, B05 | [ ] | 仅完成 B05 未配置首装冷启动冒烟（emulator-5554 两次冷启动进程存活、0 FATAL/0 Uncaught、native SQLite 建库），未在真机导入含全量账目数据后断网冷启动并核对 10s/Σ/0 toast/0 未捕获 rejection。单测旁证：runtime.test.ts、mobileAppOffline.test.ts 通过。 |
-| 5 | 首页卡片有数：本月收支/最近交易/账户资产来自本地 repo；分类统计与资产趋势本地短路 resolve 不报错不弹 toast，固定提示回网页版 | U04, A14, A25 | [ ] | 部分完成：本地卡片/VO 与统计短路单测通过（catalogVo.test.ts、overviewAgg.test.ts、overviewLocal.test.ts），overview.ts 两复杂卡片离线短路 resolve 空结果不发请求；但 overview.ts 注释说明 OverviewWidget.vue 未获授权修改，卡片内固定“回网页版”提示文案未实现，且未真机核对首页卡片与 0 toast。 |
+| 5 | 首页卡片有数：本月收支/最近交易/账户资产来自本地 repo；分类统计与资产趋势本地短路 resolve 不报错不弹 toast，固定提示回网页版 | U04, A14, A25 | [ ] | 部分完成：本地卡片/VO 与统计短路单测通过；复杂卡片“回网页版”固定提示已实现并推送（commit e48f1589：手机端 `src/views/mobile/overview/OverviewWidget.vue` 分类排行卡片下方、桌面端 `OverviewWidget.vue` 分类排行与资产趋势卡片，vue-tsc/eslint/overviewLocal.test.ts 全过）。剩余项：随 #4 真机全量验收核对首页卡片显示与 0 toast。 |
 | 6 | `localBalance` 精确公式：`MODIFY_BALANCE` 用 `related_account_amount` 差额、转账两腿各计自己 `account_id` 的 `amount`、软删排除、临时负数行计入；`account.balance` 列保持服务端对照值不被改写，UI 显示本地 Σ | A05, A11 | [x] | balance.test.ts（31 项：MODIFY_BALANCE 取 related_account_amount、转账两腿各自 account_id/amount、软删排除与临时负数计入、不改写 account.balance 列）与 catalogVo.test.ts（VO balance 用本地 Σ）通过；Z02 s1/s7 对拍与余额一致。 |
 | 7 | 无新币对拍 / 同币种跨日多笔 / 多币种账户各自汇总口径与后端对拍（前端无汇率接口本地降级时按现有账户币种口径核对，复杂跨币统计不报错） | A14, Z02 | [x] | overviewAgg.test.ts（按币种分组精确 BigInt、排除转账/软删、跨日日期序列）与 balance.test.ts（跨币种 USD/EUR 两腿各计本账户本币金额）通过；Z04 真后端 Z02 s1/s5/s6 多账户余额与 10 表 diff=0 对拍通过。 |
 | 8 | 离线新增正常：3 笔收支 + 1 笔带标签/备注/转账落临时负数行（无唯一时间冲突），临时 ID 取 `MIN-1` 重启/删中间行不撞 PK | A06, Z02 | [x] | create.test.ts（20 项：>2^53 精确 MIN-1 字符串分配、删中间行后第 4 笔不撞 PK、转账双腿与 tag_index/notes 临时行、payload.pictureIds=[]）通过；Z02 s1（离线记 4 笔→回放→re-key）Sim 与 Docker 均通过。 |
@@ -1789,7 +1789,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 | 32 | 历史图片离线策略：Mac 不可达时历史图片不发 `/pictures/*` 请求（返回 undefined 走占位）；Mac 可达且有有效会话时拉后端 `originalUrl`；Mac 鉴权失败只刷新一次会话且不触发 `userstate` reload/清 token | A13, A07, Z02 | [x] | onlinePictures.test.ts（13 项：Mac 不可达/无会话 0 请求返回 null、401 仅刷新 1 次会话再试且不触 userstate 重载/清 token、网络失败不清会话不 reload）与 pictures.test.ts ⑤（离线无缓存返回 undefined 走占位、在线合并原样 originalUrl）通过；Z02 s8 覆盖历史三层规则。 |
 | 33 | 服务端正常建账重放后字段零丢失：同秒顺延槽位边界（含软删占槽 `+0..+999`、第二腿撞行 500 归 unknown）；手机最终展示 `time` 与后端 `transaction_time` 一致，除漂移修正外快照行字段 diff 为 0 | P05, C08, Z02 | [x] | Z02 s5 同秒槽位边界在 Z04 真官方 Docker 后端实测通过，输出 +998 hit=998、spill=205007 capacity boundary、transfer legs=[998,999]（软删占槽 0..99）；Z02 s1/s5 服务端重放后快照行 10 表 diff=0 与逐笔 time 对齐通过。 |
 | 34 | `inbox`/状态页 XSS 与回环安全：`status` 只监听 `127.0.0.1` 回环，用户文本 HTML 转义，写命令只进队列不直接写库；二维码内存生成含密钥不落地不入日志 | C15 | [x] | go test -race 中 internal/status 全部 7 个测试通过：TestStatusPageEscapingAndSections（HTML 转义防 XSS）、TestStartStatusServerLoopbackGuard（仅 127.0.0.1 回环）、TestQREndpoints 与 TestReportReadOnlyAndRenderTextNoSecrets（内存二维码/状态不泄露密钥）、TestPostCommandValidBindTx/TestEnqueueCommandConcurrentUniqueAndSafeID（写命令只入队不直接写库）。 |
-| 35 | 配置二维码导入与手机同步状态简版页：扫码/粘贴/文件导入建库，密钥入 SecureStore；状态页分类计数（可改草稿/上传中/核查中/failed）、“从云端恢复的待同步任务”与 epoch 隔离列表及两按钮可用 | U01, U05, U06, C15 | [ ] | 部分完成：粘贴/文件导入与 SecureStore 密钥存储、状态面板单测全过（onboarding.test.ts 12 项、runtime.test.ts secureStore 往返、panels.test.ts 18 项含分类计数/从云端恢复的待同步任务单列不计 Σ/quarantine 两按钮）；但 onboarding.test.ts 仅测 BarcodeDetector 支持判断，未测摄像头扫码解码导入，真机扫码建库未执行。 |
+| 35 | 配置二维码导入与手机同步状态简版页：扫码/粘贴/文件导入建库，密钥入 SecureStore；状态页分类计数（可改草稿/上传中/核查中/failed）、“从云端恢复的待同步任务”与 epoch 隔离列表及两按钮可用 | U01, U05, U06, C15 | [ ] | 范围已按用户拍板调整（2026-12-31）：用户明确决定不实现摄像头扫码解码导入，首次配置采用已实现的粘贴/文件导入（密钥入 SecureStore）。粘贴/文件导入与状态面板单测已通过（onboarding.test.ts、runtime.test.ts、panels.test.ts）。剩余项：真机验收时用“粘贴导入”实际建库并核对状态页（不再要求扫码实测）。 |
 | 36 | 老文件拦截与网页版零污染：本地路由不经 axios 刷新队列、鉴权错误不清 `userstate` token 不 `location.reload`；非镜像写接口硬拒绝；汇率等只读接口静默降级；`MobileApp.vue` 离线跳过刷新 token 与 SW；网页版构建产物无 Capacitor 原生桥与行为回归 | A27, U02, U03, U07, B01 | [x] | 单测与构建双绿：`route.test.ts`（本地路由不经 axios 拦截器、`silentReadFallback` 静默降级、`OFFLINE_WRITE_UNSUPPORTED` 硬拒、错误不 reload）、`userstateOffline.test.ts`（不清 token）、`mobileAppOffline.test.ts`（离线跳 SW/token 刷新且挂浮层、非离线原行为不变）。初跑发现 Rolldown 在死代码消除前解析 `runtime.ts` 内动态 import 拉入 `@capacitor/core` 致 web 构建失败；已通过 `vite.config.ts` 非离线专用 `enforce:pre` 桩插件修复（commit `5f1952dd`）。复跑 `NODE_ENV=production vite build` 退出码 0：`dist/sw.js` 存在、全 `dist/` 内 `CapacitorSQLite` 0 命中、`__EBK_OFFLINE__` 0 残留（仅多一个极小抛错桩分包，无任何原生桥代码）；同时复跑离线 `bash android-app/scripts/build-assets.sh`（`EBK_OFFLINE=1` 真实 alias）退出码 0：由 `mobile.html` 生成 `www/index.html` 且无 `sw.js`，双模式互不污染。 |
 | 37 | 首启建库与就绪门控：未完成 bootstrap 导入前本地读写 await `dbReady` 不抢跑空库，首启 bootstrap 游标取信封值而非 LIST 最新批次 | A21, A25, U01 | [x] | database.test.ts/readRoutes.test.ts（getDbReady 延迟 50ms resolve 前并发 10+ 读全部 await 不抢跑空表）、engine.test.ts ③（bootstrap_done=0 早退 0 outbox/0 changes）与 bootstrap.test.ts ①（导入游标取信封值 50 而非 LIST 最新 99）通过；runtime.test.ts dbReady Promise 测试通过。 |
 | 38 | 灾难恢复通用 `seq` 高水位：任何保留 `device_id` 的恢复后 `max_issued_seq = max(本地保留, device_state.maxReplayedSeq, 桶内 outbox 最大 seq) + 100`（`device_state` 404 按 0） | A21, A22 | [x] | bootstrap.test.ts 专项（recoverMaxIssuedSeq 按 max(本地保留, device_state.maxReplayedSeq, 桶内本设备 outbox 最大 seq, extraLocalSeqs)+100 计算并持久化，明确断言 device_state 404/null 按 0、忽略他设备与畸形 key；device_state.maxReplayedSeq=300 时算得 400）及 recovery.test.ts 高水位测试全过。 |
@@ -1850,13 +1850,14 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 
 #### 5. §5 P1 追踪表勾选汇总
 
-- 共 45 行：**37 行 `[x]`**（均有上述实跑单测/Go `-race`/Z02/Z03 Sim 或真 Docker E2E 具体测试与场景证据支撑）；**8 行保持 `[ ]`**。
-- 保持 `[ ]` 的行号与核心原因：
-  - `#1`、`#3`：P03 真七牛备份上传下载与真桶权限/SigV4 spike 未执行。
-  - `#2`：P05 专项写接口 spike 未执行且 P06 脱敏 spike 报告未生成（仅有 Z04/Z03 部分旁证）。
-  - `#4`、`#9`、`#10`：依赖真机 WebView 内带数据断网冷启动 10s/toast 核对与 `runDeviceDbProbe`（>2^53 ID / NUL BLOB）实测，本次未在设备内执行，仅有未配置首装冒烟与 node:sqlite 探针证据。
-  - `#5`：`overview.ts` 两复杂卡片本地短路为空数据，但“固定提示回网页版”卡片文案未实现（注释注明需额外授权改 `OverviewWidget.vue`），且未真机核对。
-  - `#35`：粘贴/文件导入、SecureStore 与状态面板已单测覆盖，但摄像头扫码解码导入仅有 `BarcodeDetector` 支持判断单测、无扫码建库实测。
+- 共 45 行（2026-12-31 更新 P03/P05/P06 与 #5 提示实现后）：**40 行 `[x]`**，**5 行保持 `[ ]`**。
+- 本轮由 `[ ]` 更新为 `[x]` 的项：`#1`（真桶手动备份上传下载回校通过）、`#2`（P05 写接口专项 spike 全过 + P06 报告生成）、`#3`（真桶 S3 实测与跨桶 LIST 403 隔离验证通过）。对应代码提交与凭据均由用户本地提供，未改动方案原文。
+- 保持 `[ ]` 的 5 行及剩余原因（全部收敛到真机验收）：
+  - `#4`：尚未在真机导入全量账目后断网杀进程冷启动核对 10s / Σ / 0 toast / 0 未捕获 rejection（仅有模拟器未配置首装冒烟与单测旁证）。
+  - `#5`：“回网页版”提示代码已写好并推送（commit `e48f1589`），尚待真机核对首页卡片显示与 0 toast（与 #4 同轮验证）。
+  - `#9`、`#10`：尚未在真机 WebView 内执行 `runDeviceDbProbe` 验证 >2^53 int64 与 NUL BLOB 往返（node:sqlite 与 Go 侧均已通过）。
+  - `#35`：摄像头扫码按用户 2026-12-31 决定**不做**；已实现的粘贴/文件导入单测全过，仅差在真机上用粘贴导入实际建库一次。
+- 另有一项**非阻塞的建议优化**供后续决定：P06 压测发现持续高并发写下 Online Backup 会因 3s stall 上限超时（6/6 失败），而 `VACUUM INTO` 6/6 成功（中位 129ms），建议后续在快照封装里加“Online Backup BUSY 失败回退 `VACUUM INTO`”逻辑（见 P06 报告 §2.2，不影响当前低写入频率下已验证通过的手动备份流程）。
 
 ---
 
