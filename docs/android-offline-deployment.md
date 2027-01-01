@@ -427,6 +427,23 @@ adb -s <手机序列号> push ~/.config/ebk-sync/phone-config.json /sdcard/Downl
 | Online Backup 在极端并发写下超时 | 默认 3 秒锁等待上限内抢不到读锁 | **已内置增强**（`23cbbb3c`）：daemon 快照遇 Online Backup 失败会自动回退一次 `VACUUM INTO`，日志会打印 fallback 提示 |
 | 列表金额不显示、标题显示成「支出」、点详情报 `Transaction not found: <大数尾号00>` | `SELECT t.*` 未给 ID 列加 `CAST AS TEXT`，63 位 ID（>2^53）被原生桥 float64 舍入，导致与账户/分类表键不匹配、详情按错 ID 查库 | **已修复**：列表/月/详情查询改为对 `kind===id` 列统一 `CAST(... AS TEXT)`，并补了非 float64 精确值 ID 回归测试。重新打 APK 覆盖安装即可（数据保留） |
 
+| 统计页饼图/趋势显示「没有数据」（未升级或查看资产趋势） | 2027-01 之前旧包未做本地统计；或当前在看**资产趋势**（本期仍未本地适配） | 更新到最新 `android` 代码重打 APK 后，分类统计与收支趋势均已本地支持；资产趋势请回网页版查看 |
+| 面板点「导出流水 CSV」提示「本地暂无可导出的流水」 | 本地已确认主腿流水为 0 笔（或仅剩负数临时 ID 的未确认草稿） | 属保护性设计：0 行不写空 CSV（空表头文件回导默认导入器会报 Time 解析错）。先在联网下同步或记几笔已确认流水再导 |
+| 导出成功但找不到文件 / 提示「Android 12 及以下可能缺少存储权限」 | 文件写入的是公共 **`Documents`（文档）目录** 而不是 `Download`；Android 12 及以下插件会检查存储权限而清单未声明 | 在「文件管理 → 文档」查看；正式支持基线为 **Android 13+**（目标机 Android 16 无权限弹窗）。导出默认无 BOM，中文可在导入向导按 UTF-8 打开 |
+
+## 8.5 本地新增只读能力与网页版的口径 / 有意差异（2027-01 更新）
+
+以下三项只读功能已支持本地离线使用（详见 `plans/2027-01-android-offline-readonly-extensions.md`）：分类统计（饼图/条形图）+ 收支趋势、计划交易本月发生时间推算、`getAllTransactions` 全量流水查询与面板导出 CSV。口径与上游的差异说明如下（已单测覆盖）：
+
+1. **统计时区归属口径（与上游对齐，非差异）**：`useTransactionTimezone=false`（设备时区）按紧区间过滤，与上游等价；`useTransactionTimezone=true`（交易时区）按「粗窗口 + 每行自身 `timezone_utc_offset` 的本地日期时间二次过滤」，归属结果与网页版同设置一致。趋势按每行自身时区（或设备时区，随设置开关）决定归属年月。外币账户在无本地汇率表时，前端 `statistics.ts` 对 `amountInDefaultCurrency=null` 的项按上游逻辑不计入默认币种汇总（可在网页版补汇率口径）。
+2. **趋势年月参数**：`startYearMonth`/`endYearMonth` **空串或缺省表示该侧不限**（对齐上游 `GetNumericYearMonthRange`）；仅格式非法（非 `YYYY-M`/`YYYY-MM`）时本地降级返回 `[]` 不抛错（上游返回报错）。
+3. **非法 `tagFilter`**：格式错误项（非两段、`type` 非 0–3、标签 ID 非整数）上游返回 **HTTP 400**；本地为保证页面不崩与路由空参数安全，静默 `console.debug` 跳过该非法项，展示未应用该项过滤的结果。
+4. **`keyword`**：上游不 `trim()`（直接拼 `%kw%` 且只匹配 `comment` 列）；本地对关键词先 `trim()`（避免只输入空格时误匹配全表），仅匹配 `comment`（不含 `transaction_notes`），与上游一致。`tagFilter` 支持 0–3 类型与 `none`，子查询带时间窗口且加 `transaction_id IS NOT NULL` 防 NULL 丢行。
+5. **本地未确认草稿（负数临时 ID）**：统计、趋势与 `getAllTransactions` **包含**本地未确认草稿（保证离线视图自身一致，与网页版对拍会存在未确认差额）；**CSV 导出排除**负数临时 ID 草稿，并在成功提示中注明「另有 N 笔本地未确认草稿未导出」，避免导出幻影行。
+6. **CSV 格式与 0 行边界**：CSV 与上游一致的 14 列、`\n` 换行、**默认无 BOM**（可回导 ezbookkeeping 默认 CSV 导入器），文本字段按上游 `ReplaceDelimiters` 把换行和英文逗号替换成单个空格（不做 RFC4180 引号包裹，`"` 原样保留），排序补了 `transaction_id DESC` 次级键（上游仅按时间排序）属有意稳定化。**0 笔可导出流水时不写文件**并提示「本地暂无可导出的流水」。
+7. **返回顺序与性能**：统计 `items` 顺序上游为 Go map 随机遍历、本地为 SQL 确定顺序，前端不依赖顺序；趋势会拉回粗窗口内行到 JS 按月聚合（个人账本毫秒级），`getAllTransactions` 的 `withPictures` 逐笔解析图片在超大账本首屏可能有额外耗时（Explorer 页观察项）。
+
+
 ---
 
 ## 9. 安全红线清单（部署给别人时也请一并告知）

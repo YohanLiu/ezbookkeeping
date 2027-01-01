@@ -99,16 +99,16 @@ bash sync-daemon/scripts/check-privacy.sh
 
 ## 7. 网页版（手机浏览器）与离线 App 功能适配对照
 
-> 对照依据：本地路由白名单 `src/offline/adapter/routeTable.ts`（截至最新代码）。前端共 138 个 service 方法，本地有真实实现的为 **16 个读 + 5 个交易/图片写 = 21 个**，另有 `setLocale` 直接透传。其余分为两类处理：
-> - **静默显示为空（`silentReadFallback`）**：21 个以 `get`/`query` 开头的未镜像查询方法，本地拒绝并带 `silent` 标记（不弹报错 toast），页面显示空图表/空列表。
+> 对照依据：本地路由白名单 `src/offline/adapter/routeTable.ts`（截至最新代码）。前端共 138 个 service 方法，本地有真实实现的为 **19 个读 + 5 个交易/图片写 = 24 个**，另有 `setLocale` 直接透传。其余分为两类处理：
+> - **静默显示为空（`silentReadFallback`）**：18 个以 `get`/`query` 开头的未镜像查询方法，本地拒绝并带 `silent` 标记（不弹报错 toast），页面显示空图表/空列表。
 > - **本地拦截（`blocked`）**：95 个其余写/管理方法，不发网络请求，弹提示「本地模式不支持…请到网页版操作」（批量操作提示「本地模式不支持批量修改/删除，请到网页版操作」），错误码 `OFFLINE_WRITE_UNSUPPORTED`。
 
 ### 7.1 日常高频差异一览
 
 | 功能 | 网页版（手机浏览器） | 离线安卓 App 现状 |
 |---|---|---|
-| 分类统计饼图/条形图、收支趋势、资产趋势 | 完整可看 | 本地未计算，静默显示「没有数据」（`getTransactionStatistics` / `getTransactionStatisticsTrends` / `getTransactionStatisticsAssetTrends` 属静默空） |
-| 计划交易（本月计划交易展示） | 按计划正常生成显示 | 模板可读/可用于建账，但「本月计划交易」`getScheduledTransactionsInMonth` 本地返回空数组 |
+| 分类统计饼图/条形图、收支趋势、资产趋势 | 完整可看 | **分类统计与收支趋势已本地支持**（`getTransactionStatistics` / `getTransactionStatisticsTrends` 本地聚合，首页分类排行同步启用）；**资产趋势**（`getTransactionStatisticsAssetTrends`）仍静默空并回网页版查看 |
+| 计划交易（本月计划交易展示） | 按计划正常生成显示 | **已本地支持**：`getScheduledTransactionsInMonth` 按本地 `transaction_template` 与上游五种排程规则（含时区最小参考偏移）推算本月未发生时间点 |
 | 汇率与多币种自动折算 | 可拉最新汇率、自定义改汇率 | 仅按本地已有汇率/本币口径做基础汇总；`getLatestExchangeRates` 静默空，自定义汇率改删被拦截。汇率表不在 10 张同步镜像表内，网页版改汇率后不会经 changes 自动下发到手机 |
 | 账户管理（新增/改名/删除/隐藏/调序） | 全部可用 | 只读查看账户；所有写账户方法被本地拦截 |
 | 分类、标签、标签组的新建/改名/隐藏/删除/移动 | 全部可用 | 只读查看和使用已有项；所有增改删写方法被本地拦截（`getTransactionCategory` 等单条查询为静默空，不影响列表渲染） |
@@ -123,7 +123,7 @@ bash sync-daemon/scripts/check-privacy.sh
 ### 7.3 批量工具、报表与其他高级功能
 
 - **账单导入未适配**：文件解析（`parseImportCustomFile` / `parseImportTransaction`）、执行导入（`importTransactions`）、导入进度查询、导入预设增删改全部不支持；离线只能逐笔记账。
-- **全量流水接口与导出未适配**：`getAllTransactions` 属静默空；`getExportedUserData`（导出全部数据）静默空。CSV/全量导出需在网页版完成。
+- **全量流水查询已本地支持，CSV 可在面板导出**：`getAllTransactions` 已接入本地查询（支持 `withPictures`，供 Explorer 等页使用）；「本地同步」面板新增 **「导出流水 CSV」** 按钮，把已确认主腿流水写入手机「文件管理 → 文档」（`Documents`）目录（默认无 BOM、`ReplaceDelimiters` 清洗口径与上游一致、可回导；排除未确认负数临时草稿并在提示中注明笔数；0 笔已确认流水时不落盘并提示）。`getExportedUserData`（导出全部用户数据包）仍静默空需在网页版完成。
 - **对账功能部分可用**：未对账笔数（`getUnreconciledTransactionCounts`）本地可用；但对账区间报表（`getReconciliationStatements`）静默空，更新最后对账时间（`updateAccountLastReconciledTime`）被拦截。
 - **AI 记账与 AI 洞察未适配**：文本/小票图片识别（`recognizeTransactionText` / `recognizeReceiptImage`）被拦截；AI 洞察列表/详情（`getAllExplorations` / `getExploration` 及写操作）均为空/拦截。
 - **账户与系统设置未适配**：修改资料/头像、修改应用偏好设置、开启/关闭 2FA、生成/吊销 API/MCP Token、第三方账号绑定解绑等写操作全部拦截（本地使用离线会话，无需网页登录）。
@@ -134,8 +134,9 @@ bash sync-daemon/scripts/check-privacy.sh
 ### 7.4 为什么这样裁剪 & 后续可扩展方向
 
 - **设计原则（P1 口径）**：「手机只写单笔流水，不改基础资料结构（账户/分类/标签/模板）」，因为流水回放容易靠 `clientSessionId` 与账本保证幂等，基础资料结构修改牵涉服务端 ID 映射与多设备冲突合并，风险高。
-- **适合优先补的低成本只读增强（纯本地 SQL，风险低）**：
-  1. 分类统计（饼图/条形图）+ 收支趋势（本地 `GROUP BY` 聚合即可）；
-  2. 本月计划交易本地推算（本地 `transaction_template` 已有数据）；
-  3. 本地全量流水查询与导出 CSV（写到手机私有/下载目录）。
+- **已完成的低成本只读增强（2027-01 落地）**：
+  1. ✅ 分类统计（饼图/条形图）+ 收支趋势（本地聚合）；
+  2. ✅ 本月计划交易本地推算；
+  3. ✅ 本地全量流水查询与导出 CSV（写入手机公共 `Documents` 文档目录，非 `Download` 根目录）。
+  方案与任务拆分见 `plans/2027-01-android-offline-readonly-extensions.md` 和 `task/2027-01-android-offline-readonly-extensions-tasks.md`。资产趋势为上述之外仍未适配的复杂报表。
 - **写类基础资料（账户/分类/标签/模板改删）**：若未来放开，需要在 `outbox`/daemon 回放器中新增对应操作类型及幂等与冲突协议设计，不能简单放开拦截了事。
