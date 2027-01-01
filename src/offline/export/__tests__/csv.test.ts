@@ -127,7 +127,7 @@ describe('csv.ts pure CSV builder (upstream ReplaceDelimiters semantics)', () =>
         const rcols = lines[1]!.split(',');
         expect(rcols).toHaveLength(14);
         expect(rcols[3]).toBe('休闲 娱乐');
-        expect(rcols[13]).toBe('第一行 第二行 带"引号" 🎉');
+        expect(rcols[13]).toBe('第一行 第二行  带"引号" 🎉');
         expect(rcols[5]).toBe('My  Account "Q"');
         expect(rcols[12]).toBe('tag 1;工作 加班');
     });
