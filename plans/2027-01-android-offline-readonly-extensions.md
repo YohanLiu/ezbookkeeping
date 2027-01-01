@@ -3,7 +3,7 @@
 > 日期：2027-01-01 ｜ 目标分支：`android` ｜ 文档性质：纯只读扩展方案（不含代码实现）
 > 配套任务拆分：`task/2027-01-android-offline-readonly-extensions-tasks.md`（已与本文 v3 同步）
 >
-> v3 修订（第二轮评审后，评审报告见 `plans/reviews/2027-01-android-offline-readonly-extensions-reviews.md`）：
+> v3 修订（第二轮评审后，评审报告见 `reviews/2027-01-android-offline-readonly-extensions-reviews.md`）：
 > ① **修正趋势粗窗口公式**——上游窗口与设备时区无关（`[W_start − 14h, W_next + 12h]`，`W` 为把月初墙钟当 UTC 的 epoch），旧稿「按设备时区零点 ∓14h/12h」漏了 `+ clientOffset` 项，会有一侧变窄而漏行；
 > ② **统计补逐行本地日期时间过滤**——`useTransactionTimezone=false` 用紧区间（与上游等价）、`=true` 用「粗窗口 + 行自身偏移 `strftime` 过滤」，取消旧稿「允许 1 天内边界差异」的口径；
 > ③ 趋势空/缺省年月改为**不限**（对齐上游 `GetNumericYearMonthRange`），仅格式非法返回 `[]`；

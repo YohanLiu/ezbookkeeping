@@ -2,7 +2,7 @@
 
 > 日期：2027-01-01 ｜ 基线分支：`android`
 > 配套设计方案：`plans/2027-01-android-offline-readonly-extensions.md`（下称「方案」，v3；规则与字段口径以方案 §3～§7 为准）
-> 评审报告：`plans/reviews/2027-01-android-offline-readonly-extensions-reviews.md`
+> 评审报告：`reviews/2027-01-android-offline-readonly-extensions-reviews.md`
 >
 > v3 同步修订（第二轮评审后）：
 > ① **T01 统计时间边界改两支**（`useTransactionTimezone` 假=紧区间、真=粗窗口 + 行偏移 `strftime` 逐行过滤），并新增导出窗口/本地时间纯函数；**趋势粗窗口改为与设备时区无关的 `[W_start − 840min, W_next + 720min]`**（旧稿漏 `+ clientOffset` 项会漏行），趋势改为拉回 JS 逐行算年月、只 SELECT 必需列；趋势**空/缺省年月 = 不限**（仅格式非法返回 `[]`）；

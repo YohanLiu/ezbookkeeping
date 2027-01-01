@@ -2,7 +2,7 @@
 
 > 对应方案：`plans/2026-12-android-offline-sync.md`（**设计稿 v11**，基线分支 `android`）
 > 本文档性质：执行用任务清单与目录/契约约束。**按分工惯例，本拆分不修改方案原文**；源码核对出的方案补充/修正点集中在 §1.4 列出，建议由 yohan 本人决定是否回填方案。
-> 存放约定：本任务清单独立放在项目根目录的 `task/` 文件夹（`task/2026-12-android-offline-sync-tasks.md`），与 `plans/` 并列；方案原文与 Spike 报告仍放 `plans/`。
+> 存放约定（2027-01-01 按 yohan 拍板更新为四类平级目录）：任务清单放 `task/`；纯设计方案放 `plans/`（不再混入 Spike 或子目录）；评审报告统一放顶层 `reviews/`；Spike 与实测报告统一放顶层 `reports/`。
 
 ---
 
@@ -74,10 +74,14 @@
 task/                                                 # 独立任务文件夹（本文档所在目录）
 └── 2026-12-android-offline-sync-tasks.md              # 本文档
 
-plans/                                                # 放方案、Spike 报告与既有 reviews/，不放脚本与临时库
-├── 2026-12-android-offline-sync.md                    # 方案 v11（本拆分不改）
-├── 2026-12-android-offline-sync-spike.md              # P06 产出的脱敏 Spike 结论与参数定稿
-└── reviews/                                           # 既有审核档案，不新增散落 review 文件
+plans/                                                # 只放纯设计方案
+└── 2026-12-android-offline-sync.md                    # 方案 v11（冻结约定，本拆分不改）
+
+reviews/                                              # 顶层评审报告目录（原 plans/reviews/ 已提升至此）
+└── 2026-12-android-offline-sync-reviews.md            # 主项目审核合并档案
+
+reports/                                              # 顶层实测报告目录（新建）
+└── 2026-12-android-offline-sync-spike.md              # P06 产出的脱敏 Spike 结论与参数定稿（已移至本目录）
 
 src/offline/                                          # 前端全部新逻辑（D7）
 ├── env.d.ts / env.ts                                 # __EBK_OFFLINE__ 类型声明与 isOfflineMode()
@@ -315,7 +319,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 #### P06 · Spike 脱敏结论汇总与 §8.1 / §6.2 / §9.2 参数定稿建议（任务 3 收尾）
 - 规模：S
 - 实现文件（1）：
-  - `plans/2026-12-android-offline-sync-spike.md`（新增，全项目唯一写者）
+  - `reports/2026-12-android-offline-sync-spike.md`（新增，全项目唯一写者；2027-01-01 已随目录归档迁至 `reports/`）
 - 测试文件：无
 - 前置依赖：P03, P05
 - 可并行：A01–A27、B01–B05、C01–C16、P04、U01–U07、Z01–Z04
@@ -324,7 +328,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
   - 给出明确结论表：S3 path-style 与 `list-type=2` 全分页是否直接可用（不可用则写明需用的兼容模式）；跨桶 403 证据；手动备份在私有桶的位置规范确认；时区头必传确认；图片 API Token 上传状态码/`originalUrl` 空串表现/4xx 是否 JSON（若出现 4xx 非 JSON 导致 D20 误归 unknown，给出明确提示：`4xx 非 JSON` 是否需按 errorCode 白名单或 `StatusCode` 细分，列出方案修改建议供 yohan 拍板）；`duplicate_submissions_interval` 生产值与对 daemon 串行回放的影响；`MODIFY_BALANCE` 实际行为（含新增被拒只能改已有初始调整行的源码核实结论）；`VACUUM INTO` vs Online Backup 推荐。
   - 明确列出“建议回填方案 v11 的条目清单”（引用 §1.4 与本报告结论），**不自行编辑 `2026-12-android-offline-sync.md`**（除非 yohan 当场明确授权）。
 - 验收信号：
-  - `test -s plans/2026-12-android-offline-sync-spike.md`，`grep -E '结论|参数定稿|建议回填'` 均命中。
+  - `test -s reports/2026-12-android-offline-sync-spike.md`，`grep -E '结论|参数定稿|建议回填'` 均命中。
   - 对 `P03`、`P05` 实测记录逐项有结论（不留“待定”空项）；文件不含真实桶名/S3 空间名/密钥/Tailnet 域名（用 `~/.config/ebk-sync/forbidden-terms.txt` 中的禁止词列表逐个 `grep -F` 校验 0 命中，若该文件尚未创建则由用户先写入真实桶名等敏感词）。
   - `git diff --exit-code plans/2026-12-android-offline-sync.md` 无输出（确认方案原文未被动）。
 
@@ -1756,7 +1760,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 | # | 验收项（对应方案 §5） | 主要验证任务 | 通过 | 证据摘要 |
 |---|---|---|---|---|
 | 1 | 任务 1 生产库 Online Backup 快照手动上传七牛私有桶并下载校验完整性；生产容器不停机不重启 | P03 | [x] | 已执行 P03 TestProductionManualBackupUpload PASS（2026-12-31）：生产库 Online Backup + integrity_check=ok 后 gzip 上传至私有桶 `backup/manual-20261231-230612.db.gz`，下载解压 sha256 一致、integrity_check=ok；生产容器 StartedAt 前后均为 2026-12-27T08:12:17.229846459Z 未重启。结论已落 P06 报告 §1/§2.1。 |
-| 2 | 任务 2 独立测试容器 HTTP spike：时区头/4xx 确定性 vs 500 unknown 分类、图片 API Token 上传、同秒槽位与 D14 读回；测试库副本无孤儿 `transaction_id=0` 图（除超时设计内候选） | P05, P06 | [x] | 已执行 P05 TestSpikeBackend PASS（独立临时容器 127.0.0.1:18081，临时目录用后即毁，生产容器 StartedAt 未变）：时区头缺失 400/200008、4xx JSON errorCode 全判 failed 且 0 残留、500（含 JSON errorCode）与上传超时归 unknown 且不自动重试、MODIFY_BALANCE 205010/205028 与 floor+1 顺延、同秒槽位 500→unknown、传图关联无 tx=0 残留（除设计内超时候选，测得 1 个候选）全通过；P06 脱敏报告已生成于 `plans/2026-12-android-offline-sync-spike.md`。 |
+| 2 | 任务 2 独立测试容器 HTTP spike：时区头/4xx 确定性 vs 500 unknown 分类、图片 API Token 上传、同秒槽位与 D14 读回；测试库副本无孤儿 `transaction_id=0` 图（除超时设计内候选） | P05, P06 | [x] | 已执行 P05 TestSpikeBackend PASS（独立临时容器 127.0.0.1:18081，临时目录用后即毁，生产容器 StartedAt 未变）：时区头缺失 400/200008、4xx JSON errorCode 全判 failed 且 0 残留、500（含 JSON errorCode）与上传超时归 unknown 且不自动重试、MODIFY_BALANCE 205010/205028 与 floor+1 顺延、同秒槽位 500→unknown、传图关联无 tx=0 残留（除设计内超时候选，测得 1 个候选）全通过；P06 脱敏报告已生成于 `reports/2026-12-android-offline-sync-spike.md`（原在 `plans/` 下，2027-01-01 归档移动至此）。 |
 | 3 | 任务 3 七牛 S3 真桶 spike（SigV4、path-style、`list-type=2` 全分页/`start-after`、覆盖写、DELETE 幂等、跨桶 403、无建桶权限）与 Bucket Policy 最小权限核对，结论落脱敏报告 | P03, P06 | [x] | 已执行 P03 真桶实测：SigV4 path-style、覆盖写、list-type=2 全分页与 start-after、DELETE 204 幂等、测试前缀自造 key 全部清理无残留、代码无 CreateBucket/HeadBucket 均通过；跨桶隔离以只读 LIST 跨桶探针实测返回 403 AccessDenied 证实（对另一桶不存在 key 的 GET 返回 404 属 S3 无 ListBucket 权限时的防探测语义，详见 P06 报告 §1）；IAM 子用户密钥（非主账号）+ 最小权限生效。结论落 P06 报告。 |
 | 4 | 飞行模式离线冷启动：杀进程后重开本地全量账目/余额/分类/标签在 10 秒内加载，Σ 与重算口径一致，0 toast、0 未捕获 rejection | U03, U07, B05 | [x] | 真机 vivo V2454A（Android 16）实测通过（2026-12-31）：导入全量生产库快照 bootstrap（约 6995 笔流水）后，adb 开启飞行模式断网 → `am force-stop` 杀进程 → 重新冷启动：第 2.5 秒截图首页十二月支出 ¥10,122.50 / 收入 ¥16,146.50、今年支出 ¥132,199.00 / 收入 ¥230,335.65 已完整渲染（10 秒截图一致、无二次跳动），金额与生产库只读 SQL 重算口径分毫不差；PID 存活，logcat 0 FATAL、0 Uncaught、0 错误弹窗 toast。 |
 | 5 | 首页卡片有数：本月收支/最近交易/账户资产来自本地 repo；分类统计与资产趋势本地短路 resolve 不报错不弹 toast，固定提示回网页版 | U04, A14, A25 | [x] | 全部完成：本地卡片/VO 与统计短路单测通过；“回网页版”固定提示已实现并推送（commit e48f1589：手机端 `src/views/mobile/overview/OverviewWidget.vue` 分类排行卡片下方、桌面端对应两张卡片，vue-tsc/eslint/overviewLocal.test.ts 全过）；真机同步状态面板固定提示「分类统计、资产趋势等复杂统计请回网页版查看」真机可见；真机断网冷启动与恢复网络后跑同步全程 0 报错弹窗 toast（真机当前首页布局未挂载分类排行卡片，该卡片挂载后由 OverviewWidget.vue 渲染提示）。 |
@@ -1799,7 +1803,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
 | 42 | `state.db` 无备份全毁重建与情形 C `epoch` 隔离：运维确认后隔离桶内 outbox 到 `quarantine/`、清 ack/confirm 备份、`batchSeq` 基线取 `max(历史最大)+1000`、`manifest.epoch+1` 先更 manifest 再导同源 bootstrap；手机检测 epoch 变化 re-bootstrap，旧未确认任务（pending/pushed）标 `abandoned` + `epoch_reset_quarantine` 不发 confirm，用户可“核对网页版已有”或“重新记为新账”（新临时 ID/新 seq/新 clientSessionId） | C16, A22, U05, Z03 | [x] | Z03 7C2（无备份 --rebuild-from-scratch 隔离 outbox 到 quarantine、batchSeq 基线抬高、epoch+1 先更 manifest、手机自动 re-bootstrap 本轮 0 推、旧任务隔离核对/重记）通过；recovery.test.ts ①③（abandoned+epoch_reset_quarantine 不发 confirm、already_on_web 与 recreate_as_new 新临时 ID/新 seq/新 clientSessionId）与 Go TestRebuildStateFromScratch_FullFlow 全过。 |
 | 43 | `manifest.json` 初始化 epoch=1 且已有 manifest 不重置 epoch；`epoch` 与 `schemaVersion` 职责分离（schema 不支持停同步提示升级） | C12, A23 | [x] | Go internal/changes TestManifest_CreateWhenMissingAndPreserveEpoch（缺失初始化 epoch=1、已有 manifest 保持原 epoch）与 TestExportBootstrap_SameSourceAndPreservesManifestEpoch 通过；前端 bootstrap.test.ts 与 engine.test.ts 验证 schemaVersion 不支持时停止同步并提示升级（与 epoch 隔离职责分离）。 |
 | 44 | `daemon_state.json` 高水位镜像与 `state.db` 每日私有桶备份：先写 `device_state` 再删 outbox；距上次 >24h 且有变更才备份自身 `state.db`（Online Backup API）gzip 入私有桶并保留最近 7 份 | C08, C13 | [x] | go test -race 中 TestMirrorDaemonState_MatchesBatchCursors（device_state 高水位镜像）与 TestBackupStateDB_DailyGuardSignatureAndIntegrity、TestBackupStateDB_RetentionAndFailureKeepsMeta（>24h 且有变更才 Online Backup gzip 上传自身 state.db、保留最近 7 份）全部通过；daemon 步骤顺序测试 TestCycleOrderConfirmBeforeReplayBeforeChanges 验证先落 device_state 后删 outbox。 |
-| 45 | 上游合并面控制与脱敏合规：老文件改动仅 §6.4 允许表内 5 个文件 + `transaction.ts` 零改动、后端 `pkg/` 零改动、根 `package.json`/`go.mod`/`tsconfig.json` 零改动；脱敏扫描通过、`plans/` 仅保留方案/Spike 报告与既有 `reviews/`、`task/` 仅存任务文档 | B01, U03, Z05 | [x] | BASE=fcb24f4f^ 复核：老文件 diff 仅 vite.config.ts、services.ts、userstate.ts、overview.ts、MobileApp.vue 5 个允许文件；transaction.ts、src/router、pkg/、cmd/、go.mod、go.sum、package.json、package-lock.json、tsconfig.json 与方案文档 git diff 均为 0；check-privacy.sh 通过（222 文件）；git ls-files 确认 plans/ 仅方案文档+既有 reviews/（P06 spike 报告尚未产生）、task/ 仅本任务文档。 |
+| 45 | 上游合并面控制与脱敏合规：老文件改动仅 §6.4 允许表内 5 个文件 + `transaction.ts` 零改动、后端 `pkg/` 零改动、根 `package.json`/`go.mod`/`tsconfig.json` 零改动；脱敏扫描通过（含 `plans/`、`task/`、`reviews/`、`reports/` 范围）；2027-01-01 目录约定更新为 `plans/` 仅纯方案、`reviews/` 评审、`reports/` 实测报告、`task/` 任务文档 | B01, U03, Z05 | [x] | BASE=fcb24f4f^ 复核：老文件 diff 仅 vite.config.ts、services.ts、userstate.ts、overview.ts、MobileApp.vue 5 个允许文件；transaction.ts、src/router、pkg/、cmd/、go.mod、go.sum、package.json、package-lock.json、tsconfig.json 与方案文档 git diff 均为 0；check-privacy.sh 通过（222 文件）；git ls-files 确认 plans/ 仅方案文档+既有 reviews/（P06 spike 报告尚未产生）、task/ 仅本任务文档。 |
 
 ### Z05 自动化复核与 git diff 审查记录（2026-12-31）
 
@@ -1835,7 +1839,7 @@ sync-daemon/                                          # Mac 常驻/定时同步�
    - 指定老文件/后端/根配置集合内 `git diff --name-only BASE..HEAD` 仅 5 个允许文件：`src/MobileApp.vue`、`src/lib/services.ts`、`src/lib/userstate.ts`、`src/stores/overview.ts`、`vite.config.ts`。
    - 5 文件 `--numstat`（增/删行数）：`src/MobileApp.vue` +22/-2；`src/lib/services.ts` +4/-1；`src/lib/userstate.ts` +80/-0；`src/stores/overview.ts` +34/-0；`vite.config.ts` +53/-3（合计 +193/-6，含 5f1952dd 构建桩插件）。
    - `src/stores/transaction.ts`、`src/router`、`pkg/`、`cmd/`、`go.mod`、`go.sum`、`package.json`、`package-lock.json`、`tsconfig.json` 的 diff 为空；`git diff HEAD -- plans/2026-12-android-offline-sync.md` 为空（方案文档 0 改动）。
-   - `git ls-files plans task` 输出仅：`plans/2026-12-android-offline-sync.md`、`plans/reviews/2026-12-android-offline-sync-reviews.md`、`task/2026-12-android-offline-sync-tasks.md`（P06 spike 报告未生成，无违规多余文档）。
+   - `git ls-files plans task` 当时输出仅：`plans/2026-12-android-offline-sync.md`、`plans/reviews/2026-12-android-offline-sync-reviews.md`、`task/2026-12-android-offline-sync-tasks.md`（历史验收时快照；2027-01-01 按用户拍板将评审移至顶层 `reviews/`、实测报告移至顶层 `reports/`，`plans/` 现在仅含两份纯方案，相关引用与 `check-privacy.sh` 扫描范围已同步更新）。
 
 #### 3. B05 真机/模拟器冒烟事实与 §16.2.6 探针边界
 

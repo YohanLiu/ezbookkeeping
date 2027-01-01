@@ -49,7 +49,7 @@ CANDIDATES=()
 if [[ "$IS_GIT" -eq 1 ]]; then
     while IFS= read -r rel; do
         case "$rel" in
-            task/*|plans/*|src/offline/*|sync-daemon/*|android-app/*|vite.config.ts|src/lib/services.ts|src/lib/userstate.ts|src/stores/overview.ts|src/MobileApp.vue)
+            task/*|plans/*|reports/*|reviews/*|src/offline/*|sync-daemon/*|android-app/*|vite.config.ts|src/lib/services.ts|src/lib/userstate.ts|src/stores/overview.ts|src/MobileApp.vue)
                 ;;
             *)
                 continue

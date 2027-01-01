@@ -40,10 +40,11 @@
 | `src/offline/` | 前端离线核心：`db/`（迁移与编解码）、`repo/`（本地 VO 与余额）、`outbox/`（本地队列与草稿改删/重试）、`sync/`（S3 客户端、bootstrap、增量应用、ack、epoch 恢复、引擎）、`adapter/`（本地路由替换上游 API）、`platform/`（Capacitor 原生桥封装）与 `ui/`（首次导入引导、悬浮同步状态面板） |
 | `android-app/` | 独立 npm 包的 Capacitor 7 安卓壳（根 `package.json` 零改动）、原生 `android/` 工程、打包/安装/静态核验脚本 `scripts/` |
 | `sync-daemon/` | 独立 Go module：`cmd/sync-daemon`（正式守护进程）、`cmd/fake-s3`（联调 S3 模拟服务）、`internal/`（回放、changes 发布、快照 Online Backup/VACUUM、幂等账本、状态 HTTP 服务）、`scripts/`（Docker E2E、脱敏扫描） |
-| `docs/android-offline-deployment.md` | **从零部署与日常使用手册（推荐先读）** |
-| `plans/2026-12-android-offline-sync.md` | 设计稿 v11 原文 |
-| `plans/2026-12-android-offline-sync-spike.md` | P03/P05/P06 真桶与写接口脱敏 spike 报告，以及真机验收补充结论 |
-| `task/2026-12-android-offline-sync-tasks.md` | 66 个任务拆分与 P1 验收追踪表（§4 位于文件底部，当前 45/45 全部通过） |
+| `docs/` | 部署与日常使用手册、文档（含 `android-offline-deployment.md`） |
+| `plans/` | **只放纯设计方案**（`2026-12-android-offline-sync.md` 主设计稿 v11、`2027-01-android-offline-readonly-extensions.md` 三项只读扩展方案 v3），不混放评审或实测报告 |
+| `reviews/` | **方案与任务评审报告**（主项目评审合并档案 + 三项只读扩展评审报告），平级独立目录 |
+| `task/` | **编码任务拆分与验收勾选表**（`*-tasks.md`，各批次一一对应） |
+| `reports/` | **实测 / Spike / 验收报告**（`2026-12-android-offline-sync-spike.md` 等 P03/P05/P06 实测与参数结论报告，独立平级目录） |
 
 ## 4. 常用开发与验证命令
 
