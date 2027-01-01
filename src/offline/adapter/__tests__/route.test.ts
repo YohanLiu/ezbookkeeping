@@ -168,7 +168,7 @@ describe('offline adapter wrapOfflineServices (A27)', () => {
         expect(p1).toBe(p2);
     });
 
-    it('routes ALL 21 local read/write methods to injected handlers returning {success:true,result} without touching base', async () => {
+    it('routes ALL 24 local read/write methods to injected handlers returning {success:true,result} without touching base', async () => {
         const readHandlers: Record<string, OfflineRouteHandler> = {};
         const writeHandlers: Record<string, OfflineRouteHandler> = {};
         for (const name of LOCAL_ROUTE_METHODS) {

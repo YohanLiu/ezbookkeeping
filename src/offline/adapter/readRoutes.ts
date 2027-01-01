@@ -22,6 +22,8 @@ import type {
     TransactionDailyAmountsRequest,
     TransactionDailyAmountsResponseItem,
     TransactionInfoPageWrapperResponse,
+    TransactionStatisticResponse,
+    TransactionStatisticTrendsResponseItem,
     TransactionInfoPageWrapperResponse2,
     TransactionInfoResponse,
     TransactionUnreconciledCountRequest,
@@ -34,15 +36,18 @@ import type { SqliteDriver } from '../db/driver.ts';
 import { listAccountVOs, getAccountVOById } from '../repo/accountVo.ts';
 import { listCategoryVOMap, listTagVOs, listTagGroupVOs } from '../repo/catalogVo.ts';
 import { getProfileVO, getCustomIconsVO } from '../repo/profileVo.ts';
-import { listTemplateVOs, getTemplateVOById, getScheduledInMonthLocalResult } from '../repo/templateVo.ts';
+import { listTemplateVOs, getTemplateVOById } from '../repo/templateVo.ts';
 import {
     queryTransactionsPage,
     queryTransactionsByMonth,
-    getTransactionVODetail
+    getTransactionVODetail,
+    queryAllTransactionsLocal
 } from '../repo/transactionQuery.ts';
 import type { QueryTransactionsPageRequest, QueryTransactionsByMonthRequest } from '../repo/transactionQuery.ts';
 import { aggregateTransactionAmounts, aggregateTransactionDailyAmounts } from '../repo/overviewAmounts.ts';
 import { aggregateUnreconciledCounts } from '../repo/overviewUnreconciled.ts';
+import { queryTransactionStatisticsLocal, queryTransactionStatisticsTrendsLocal } from '../repo/statisticsQuery.ts';
+import { queryScheduledOccurrencesInMonthLocal } from '../repo/scheduledQuery.ts';
 
 export interface ReadRoutesDeps {
     getDriver: () => Promise<SqliteDriver>;
@@ -188,10 +193,26 @@ export function createReadRoutes(
             return getCustomIconsVO();
         },
 
-        getScheduledTransactionsInMonth: async (): Promise<ScheduledTransactionOccurrenceResponse[]> => {
+        getAllTransactions: async (req?: Parameters<typeof queryAllTransactionsLocal>[1]): Promise<TransactionInfoResponse[]> => {
             const driver = await deps.getDriver();
-            void driver;
-            return getScheduledInMonthLocalResult();
+            return queryAllTransactionsLocal(driver, req ?? {}, {
+                resolvePictures: req?.withPictures ? deps.resolvePictures : undefined
+            });
+        },
+
+        getTransactionStatistics: async (req?: Parameters<typeof queryTransactionStatisticsLocal>[1]): Promise<TransactionStatisticResponse> => {
+            const driver = await deps.getDriver();
+            return queryTransactionStatisticsLocal(driver, req ?? {});
+        },
+
+        getTransactionStatisticsTrends: async (req?: Parameters<typeof queryTransactionStatisticsTrendsLocal>[1]): Promise<TransactionStatisticTrendsResponseItem[]> => {
+            const driver = await deps.getDriver();
+            return queryTransactionStatisticsTrendsLocal(driver, req ?? {});
+        },
+
+        getScheduledTransactionsInMonth: async (params?: { year?: number; month?: number }): Promise<ScheduledTransactionOccurrenceResponse[]> => {
+            const driver = await deps.getDriver();
+            return queryScheduledOccurrencesInMonthLocal(driver, { year: params?.year, month: params?.month });
         }
     };
 }

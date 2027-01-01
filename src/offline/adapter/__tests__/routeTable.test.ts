@@ -56,6 +56,7 @@ describe('routeTable', () => {
             'getTransactions', 'getAllTransactionsByMonth', 'getTransaction', 'getTransactionAmounts',
             'getUnreconciledTransactionCounts', 'getTransactionDailyAmounts', 'getProfile',
             'getAllUserCustomIcons', 'getScheduledTransactionsInMonth',
+            'getAllTransactions', 'getTransactionStatistics', 'getTransactionStatisticsTrends',
             'addTransaction', 'modifyTransaction', 'deleteTransaction',
             'uploadTransactionPicture', 'removeUnusedTransactionPicture'
         ];

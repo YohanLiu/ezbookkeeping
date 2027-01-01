@@ -16,6 +16,7 @@ import type { TransactionInfoResponse } from '@/models/transaction.ts';
 import type { TransactionPictureInfoBasicResponse } from '@/models/transaction_picture_info.ts';
 import type { RawTransactionRow } from './transactionVo.ts';
 import { toTransactionInfoVOs } from './transactionVo.ts';
+import { buildTagFilterCondition, buildKeywordCondition, combineFilterConditions } from './transactionFilter.ts';
 
 // Native Capacitor SQLite returns INTEGER columns as JS numbers, which silently rounds
 // 63-bit IDs (transaction_id, category_id, account_id, ...) beyond 2^53. Always CAST id
@@ -415,4 +416,67 @@ export async function getTransactionVODetail(
 
     const items = await toTransactionInfoVOs([row], { db: driver, resolvePictures: options?.resolvePictures });
     return items[0] ?? null;
+}
+
+
+export interface QueryAllTransactionsLocalRequest {
+    type?: number | string;
+    startTime?: number | string;
+    endTime?: number | string;
+    tagFilter?: string;
+    keyword?: string;
+    matchMode?: number;
+    withPictures?: boolean;
+}
+
+/**
+ * Local `getAllTransactions` query: non-deleted main legs (`type IN (1,2,3,4)`), exact
+ * string IDs via CAST, time bounds in seconds (`endTime*1000+999` inclusive), upstream
+ * `transactionFilter` semantics for tagFilter (0-3 / none) and comment-only keyword.
+ */
+export async function queryAllTransactionsLocal(
+    driver: SqliteDriver,
+    req?: QueryAllTransactionsLocalRequest,
+    options?: { resolvePictures?: (transactionId: string) => Promise<TransactionPictureInfoBasicResponse[] | undefined> }
+): Promise<TransactionInfoResponse[]> {
+    const toPosSec = (v: number | string | undefined): number => {
+        const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+        return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    };
+    const startSec = toPosSec(req?.startTime);
+    const endSec = toPosSec(req?.endTime);
+    const minTimeMs = startSec > 0 ? startSec * 1000 : 0;
+    const maxTimeMs = endSec > 0 ? endSec * 1000 + 999 : 0;
+
+    const base = await buildBaseWhere(driver, {
+        maxTime: maxTimeMs,
+        minTime: minTimeMs,
+        type: req?.type
+    });
+
+    const tagWindow: { minTimeMs?: number; maxTimeMs?: number } = {};
+    if (startSec > 0) {
+        tagWindow.minTimeMs = minTimeMs;
+    }
+    if (endSec > 0) {
+        tagWindow.maxTimeMs = maxTimeMs;
+    }
+    const extra = combineFilterConditions(
+        buildTagFilterCondition(req?.tagFilter, tagWindow, 't'),
+        buildKeywordCondition(req?.keyword, req?.matchMode, 't')
+    );
+
+    const whereSql = extra.sql ? `${base.where} AND ${extra.sql}` : base.where;
+    const params: SqlValue[] = [...base.params, ...extra.params];
+    const rows = await driver.query<RawTransactionRow>(
+        `${SELECT_FROM_TRANSACTION_T_SQL}
+         WHERE ${whereSql}
+         ORDER BY t."transaction_time" DESC, t."transaction_id" DESC`,
+        params
+    );
+
+    return toTransactionInfoVOs(rows, {
+        db: driver,
+        resolvePictures: req?.withPictures ? options?.resolvePictures : undefined
+    });
 }

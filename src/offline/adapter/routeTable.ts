@@ -10,10 +10,13 @@ export const LOCAL_READ_METHODS = [
     'getTransactionTemplate',
     'getTransactions',
     'getAllTransactionsByMonth',
+    'getAllTransactions',
     'getTransaction',
     'getTransactionAmounts',
     'getUnreconciledTransactionCounts',
     'getTransactionDailyAmounts',
+    'getTransactionStatistics',
+    'getTransactionStatisticsTrends',
     'getProfile',
     'getAllUserCustomIcons',
     'getScheduledTransactionsInMonth'

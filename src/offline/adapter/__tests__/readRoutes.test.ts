@@ -13,6 +13,8 @@ import type {
     TransactionAmountsResponse,
     TransactionDailyAmountsResponseItem,
     TransactionInfoPageWrapperResponse,
+    TransactionStatisticResponse,
+    TransactionStatisticTrendsResponseItem,
     TransactionInfoPageWrapperResponse2,
     TransactionInfoResponse,
     TransactionUnreconciledCountResponse
@@ -323,7 +325,7 @@ describe('A25 readRoutes', () => {
         await driver.close?.();
     });
 
-    it('provides exactly the 16 LOCAL_READ_METHODS keys and calls getDriver on first line of every method', async () => {
+    it('provides exactly the 19 LOCAL_READ_METHODS keys and calls getDriver on first line of every method', async () => {
         const deps = makeDeps(driver);
         const routes = createReadRoutes(deps);
         expect(Object.keys(routes).sort()).toEqual([...LOCAL_READ_METHODS].sort());
@@ -338,6 +340,9 @@ describe('A25 readRoutes', () => {
             call(routes, 'getTransactionTemplate', { id: '501' }),
             call(routes, 'getTransactions', { count: 5 }),
             call(routes, 'getAllTransactionsByMonth', { year: 2026, month: 6 }),
+            call(routes, 'getAllTransactions', { startTime: 0, endTime: 0 }),
+            call(routes, 'getTransactionStatistics', {}),
+            call(routes, 'getTransactionStatisticsTrends', { startYearMonth: '2026-06', endYearMonth: '2026-06' }),
             call(routes, 'getTransaction', { id: '2001' }),
             call(routes, 'getTransactionAmounts', { useTransactionTimezone: false }, [], [], ''),
             call(routes, 'getUnreconciledTransactionCounts', { accountIds: [] }),
@@ -346,7 +351,7 @@ describe('A25 readRoutes', () => {
             call(routes, 'getAllUserCustomIcons'),
             call(routes, 'getScheduledTransactionsInMonth', { year: 2026, month: 6 })
         ]);
-        expect(deps.getDriver).toHaveBeenCalledTimes(16);
+        expect(deps.getDriver).toHaveBeenCalledTimes(19);
     });
 
     it('getAllAccounts returns array with local Σ balance (incl. subAccounts, visibleOnly) and getAccount throws on missing/deleted', async () => {
@@ -661,6 +666,66 @@ describe('A25 readRoutes', () => {
         );
         expect(Array.isArray(scheduled)).toBe(true);
         expect(scheduled).toEqual([]);
+    });
+
+
+    it('T04 new local handlers: getAllTransactions (incl withPictures), statistics, trends and real scheduled calculation', async () => {
+        const picSpy = vi.fn(async (_id: string) => [{ id: 'pic1' }] as unknown as TransactionPictureInfoBasicResponse[]);
+        const routes = createReadRoutes({
+            getDriver: async () => driver,
+            resolvePictures: picSpy
+        });
+
+        // Controlled rows: main legs + one type=5 second leg + one soft-deleted row
+        const ins = async (id: string, type: number, deleted: number, amount: string, timeMs: number) => {
+            await driver.run(
+                `INSERT INTO "transaction" ("transaction_id", "uid", "deleted", "type", "category_id", "account_id", "transaction_time", "timezone_utc_offset", "amount", "related_id", "related_account_id", "related_account_amount", "comment", "created_unix_time", "updated_unix_time", "deleted_unix_time")
+                 VALUES (?, 1, ?, ?, '10', '101', ?, 0, ?, '0', '0', 0, 't04row', 1700000000, 1700000000, 0)`,
+                [id, deleted, type, timeMs, amount]
+            );
+        };
+        await ins('3862559306972921801', 3, 0, '1200', 1782835200000); // 2026-07-01
+        await ins('3862559306972921802', 5, 0, '1200', 1782835201000); // type=5 second leg -> excluded
+        await ins('3862559306972921803', 2, 1, '500', 1782835202000);  // deleted -> excluded
+
+        const all = await call<TransactionInfoResponse[]>(routes, 'getAllTransactions', { withPictures: true });
+        const found = all.find((x) => x.id === '3862559306972921801');
+        expect(found).toBeDefined();
+        expect(found?.sourceAmount).toBe(1200);
+        expect(found?.pictures).toEqual([{ id: 'pic1' }]);
+        expect(picSpy).toHaveBeenCalled();
+        expect(all.some((x) => x.id === '3862559306972921802')).toBe(false);
+        expect(all.some((x) => x.id === '3862559306972921803')).toBe(false);
+
+        const stats = await call<TransactionStatisticResponse>(routes, 'getTransactionStatistics', {});
+        expect(typeof stats.startTime).toBe('number');
+        expect(Array.isArray(stats.items)).toBe(true);
+        expect(stats.items.length).toBeGreaterThan(0);
+        expect(typeof stats.items[0]!.amount).toBe('string');
+
+        const statsEmpty = await call<TransactionStatisticResponse>(routes, 'getTransactionStatistics', undefined);
+        expect(statsEmpty.items.length).toBeGreaterThan(0);
+        const trendsEmpty = await call<TransactionStatisticTrendsResponseItem[]>(routes, 'getTransactionStatisticsTrends', {});
+        expect(trendsEmpty.length).toBeGreaterThan(0);
+        const trends = await call<TransactionStatisticTrendsResponseItem[]>(routes, 'getTransactionStatisticsTrends', { startYearMonth: '2026-01', endYearMonth: '2026-12' });
+        for (let i = 1; i < trends.length; i++) {
+            expect(trends[i]!.year * 100 + trends[i]!.month).toBeGreaterThan(trends[i - 1]!.year * 100 + trends[i - 1]!.month);
+        }
+
+        // Insert active daily future schedule template far future month (2099-06)
+        await driver.run(
+            `INSERT INTO "transaction_template" ("template_id", "uid", "deleted", "template_type", "name", "type", "category_id", "account_id", "scheduled_frequency_type", "scheduled_frequency", "scheduled_start_time", "scheduled_end_time", "scheduled_at", "scheduled_timezone_name", "scheduled_timezone_utc_offset", "tag_ids", "amount", "related_account_id", "related_account_amount", "hide_amount", "comment", "display_order", "created_unix_time", "updated_unix_time", "deleted_unix_time")
+             VALUES ('3861054316206882899', 1, 0, 2, 'daily future', 3, '10', '101', 3, '1', NULL, NULL, 0, '', 0, '', 100, '0', 0, 0, '', 1, 1700000000, 1700000000, 0)`
+        );
+        const sched = await call<ScheduledTransactionOccurrenceResponse[]>(routes, 'getScheduledTransactionsInMonth', { year: 2099, month: 6 });
+        expect(sched.length).toBeGreaterThan(0);
+        expect(sched.some((s) => s.templateId === '3861054316206882899')).toBe(true);
+        for (let i = 0; i < sched.length; i++) {
+            expect(typeof sched[i]!.templateId).toBe('string');
+            expect(sched[i]!.scheduledTime).toBeGreaterThan(1e9);
+            expect(sched[i]!.scheduledTime).toBeLessThan(1e11);
+            if (i > 0) expect(sched[i]!.scheduledTime).toBeGreaterThanOrEqual(sched[i - 1]!.scheduledTime);
+        }
     });
 
     it('waits for getDbReady (resolved after 50ms) before querying: 10+ concurrent reads never hit missing tables', async () => {

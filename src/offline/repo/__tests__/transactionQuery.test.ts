@@ -6,6 +6,7 @@ import { createTestDriverWithSchema } from '../../__tests__/helpers/node-sqlite.
 import { toTransactionInfoVOs } from '../transactionVo.ts';
 import {
     getTransactionVODetail,
+    queryAllTransactionsLocal,
     queryTransactionsByMonth,
     queryTransactionsPage
 } from '../transactionQuery.ts';
@@ -371,6 +372,59 @@ describe('63-bit ID CAST AS TEXT precision guard (native bridge regression)', ()
             expect(detail).not.toBeNull();
             expect(detail!.id).toBe(bigTx);
             expect(detail!.sourceAmount).toBe(1800);
+        } finally {
+            await db.close?.();
+        }
+    });
+});
+
+
+describe('queryAllTransactionsLocal (T04 full local query)', () => {
+    it('filters soft-deleted/type=5, exact 63-bit IDs, second boundaries, tag 0-3/none and comment-only keyword, withPictures', async () => {
+        const db = await createTestDriverWithSchema();
+        try {
+            const ins = async (id: string, type: number, amount: string, timeMs: number, comment: string, deleted = 0) => {
+                await db.run(
+                    `INSERT INTO "transaction" ("transaction_id", "uid", "deleted", "type", "category_id", "account_id", "transaction_time", "timezone_utc_offset", "amount", "related_id", "related_account_id", "related_account_amount", "comment", "created_unix_time", "updated_unix_time", "deleted_unix_time")
+                     VALUES (?, 1, ?, ?, '10', '1', ?, 0, ?, '0', '0', 0, ?, 1700000000, 1700000000, 0)`,
+                    [id, deleted, type, timeMs, amount, comment]
+                );
+            };
+            await ins('1001', 3, '10', 2000 * 1000, 'Apple pie');
+            await ins('1002', 2, '20', 2000 * 1000 + 999, 'Coffee notes only here');
+            await ins('1003', 4, '30', 2001 * 1000, 'Transfer main', 0); // end*1000+999 at end=2001? end=2001 includes 2001.999 -> use end=2000 to exclude
+            await ins('1004', 1, '40', 2002 * 1000, 'Balance adj');
+            await ins('1005', 5, '30', 2000 * 1000, 'Second leg');
+            await ins('1006', 3, '50', 2000 * 1000, 'Deleted', 1);
+            await ins('3862559306972921887', 3, '60', 1500 * 1000, 'Big id row');
+
+            await db.run(`INSERT INTO "transaction_tag_index" ("tag_index_id", "uid", "deleted", "transaction_time", "tag_id", "transaction_id", "created_unix_time") VALUES (1, 1, 0, 2000000, '5', '1001', 1700000000)`);
+            await db.run(`INSERT INTO "transaction_notes" ("transaction_id", "uid", "deleted", "content", "created_unix_time") VALUES ('1002', 1, 0, ?, 1700000000)`, [new TextEncoder().encode('SecretKeywordInNotes')]);
+
+            const all = await queryAllTransactionsLocal(db, {});
+            expect(all.some((x) => x.id === '1005' || x.id === '1006')).toBe(false);
+            expect(all.some((x) => x.id === '1001' && x.sourceAmount === 10)).toBe(true);
+            expect(all.some((x) => x.id === '3862559306972921887')).toBe(true);
+            // Sorted DESC by transaction_time
+            for (let i = 1; i < all.length; i++) {
+                expect(Number(all[i - 1]!.timeSequenceId)).toBeGreaterThanOrEqual(Number(all[i]!.timeSequenceId));
+            }
+
+            const bound = await queryAllTransactionsLocal(db, { startTime: 2000, endTime: 2000 });
+            expect(bound.map((x) => x.id)).toContain('1001');
+            expect(bound.map((x) => x.id)).toContain('1002'); // end*1000+999 included
+            expect(bound.map((x) => x.id)).not.toContain('1003'); // 2001s excluded
+
+            expect((await queryAllTransactionsLocal(db, { tagFilter: 'none' })).some((x) => x.id === '1001')).toBe(false);
+            expect((await queryAllTransactionsLocal(db, { tagFilter: '0:5' })).map((x) => x.id)).toEqual(['1001']);
+            expect((await queryAllTransactionsLocal(db, { tagFilter: '2:5' })).map((x) => x.id)).not.toContain('1001');
+
+            expect(await queryAllTransactionsLocal(db, { keyword: 'SecretKeywordInNotes' })).toEqual([]);
+            expect((await queryAllTransactionsLocal(db, { keyword: 'apple', matchMode: 1 })).map((x) => x.id)).toContain('1001');
+
+            expect(Array.isArray(await queryAllTransactionsLocal(db, undefined))).toBe(true);
+            const withPics = await queryAllTransactionsLocal(db, { withPictures: true }, { resolvePictures: async () => [{ id: 'picX' } as never] });
+            expect(withPics.some((x) => x.pictures?.length === 1)).toBe(true);
         } finally {
             await db.close?.();
         }
