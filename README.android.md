@@ -46,6 +46,18 @@
 | `task/` | **编码任务拆分与验收勾选表**（`*-tasks.md`，各批次一一对应） |
 | `reports/` | **实测 / Spike / 验收报告**（`2026-12-android-offline-sync-spike.md` 等 P03/P05/P06 实测与参数结论报告，独立平级目录） |
 
+### 文档目录分类约定（四类平级目录，互不混放）
+
+```text
+plans/      # 只放纯设计方案（不混放评审或实测报告，不放子目录）
+reviews/    # 方案与任务的评审报告
+task/       # 编码任务拆分（*-tasks.md）与验收勾选记录
+reports/    # 实测 / Spike / 验收报告（如真桶、写接口、压测结论报告）
+docs/       # 部署手册、使用指南等说明文档
+```
+
+新增文档时按上面类型落位：写新需求方案放 `plans/` 并在 `task/` 配对应 `-tasks.md` 拆分；方案评审进 `reviews/`；实测结论进 `reports/`。
+
 ## 4. 常用开发与验证命令
 
 前置环境：Node 22+、Go（支持 cgo，macOS 需 Xcode Command Line Tools）、JDK 21、Android SDK（platform 35 / build-tools）。
