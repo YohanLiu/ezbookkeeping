@@ -485,6 +485,24 @@ export async function createCapacitorPlatform(): Promise<Platform> {
         fileStore,
         networkMonitor,
         httpTransport,
-        createSqliteDriver: (dbName: string): Promise<SqliteDriver> => createCapacitorSqliteDriver(dbName)
+        createSqliteDriver: (dbName: string): Promise<SqliteDriver> => createCapacitorSqliteDriver(dbName),
+        writePublicDocumentText: async (fileName: string, content: string): Promise<{ uri: string }> => {
+            if (!fileName || typeof fileName !== 'string' || fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) {
+                throw new Error('Invalid file name');
+            }
+            try {
+                const result = await Filesystem.writeFile({
+                    path: fileName,
+                    data: content,
+                    directory: Directory.Documents,
+                    encoding: 'utf8',
+                    recursive: true
+                });
+                return { uri: result.uri };
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err ?? '');
+                throw new Error('写入公共文档目录失败（Android 12 及以下可能缺少存储权限）：' + msg);
+            }
+        }
     };
 }

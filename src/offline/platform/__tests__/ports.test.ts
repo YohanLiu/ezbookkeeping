@@ -337,7 +337,8 @@ describe('static architecture guardrails (A04 acceptance)', () => {
         const dirs = [
             fileURLToPath(new URL('../../db', import.meta.url)),
             fileURLToPath(new URL('../../repo', import.meta.url)),
-            fileURLToPath(new URL('../../outbox', import.meta.url))
+            fileURLToPath(new URL('../../outbox', import.meta.url)),
+            fileURLToPath(new URL('../../export', import.meta.url))
         ];
 
         let checkedCount = 0;
@@ -360,6 +361,7 @@ describe('static architecture guardrails (A04 acceptance)', () => {
         // `db` and `repo` already contain production modules; guard against a vacuous pass.
         expect(checkedCount).toBeGreaterThan(0);
         expect(collectTopLevelSourceFiles(fileURLToPath(new URL('../../db', import.meta.url))).length).toBeGreaterThan(0);
+        expect(collectTopLevelSourceFiles(fileURLToPath(new URL('../../export', import.meta.url))).length).toBeGreaterThan(0);
     });
 
     it('ports.ts and memory.ts have no @capacitor imports or references', () => {

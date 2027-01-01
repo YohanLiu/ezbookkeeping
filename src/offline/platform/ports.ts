@@ -66,4 +66,6 @@ export interface Platform {
     networkMonitor: NetworkMonitor;
     httpTransport: HttpTransport;
     createSqliteDriver(dbName: string): Promise<SqliteDriver>;
+    /** Writes a UTF-8 text file to public Documents directory (Android 13+ baseline; optional port for tests). */
+    writePublicDocumentText?(fileName: string, content: string): Promise<{ uri: string }>;
 }

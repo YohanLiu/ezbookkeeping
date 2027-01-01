@@ -14,6 +14,13 @@ export interface DriftItem {
     accountName?: string;
 }
 
+export interface ExportCsvResultLike {
+    fileName?: string;
+    uri?: string;
+    rowCount?: number;
+    excludedDraftCount?: number;
+}
+
 export interface DeviceProbeReportLike {
     ok?: boolean;
     summary: string;
@@ -32,6 +39,7 @@ export interface PanelActions {
     ) => Promise<unknown> | unknown;
     syncNow?: () => Promise<unknown> | unknown;
     probe?: () => Promise<DeviceProbeReportLike | unknown> | unknown;
+    exportCsv?: () => Promise<ExportCsvResultLike | unknown> | ExportCsvResultLike | unknown;
 }
 
 export interface PanelRuntimeApi {
@@ -42,6 +50,7 @@ export interface PanelRuntimeApi {
     bindExisting?: PanelActions['bindExisting'];
     discardOrphan?: PanelActions['discardOrphan'];
     quarantineResolve?: PanelActions['quarantineResolve'];
+    exportCsv?: PanelActions['exportCsv'];
 }
 
 export interface PanelViewState {
@@ -58,7 +67,8 @@ export type PanelAction =
     | { type: 'discardOrphan'; seq: number }
     | { type: 'quarantineResolve'; seq: number; resolution: QuarantineResolutionAction; keepOriginalTime?: boolean }
     | { type: 'syncNow' }
-    | { type: 'probe' };
+    | { type: 'probe' }
+    | { type: 'exportCsv' };
 
 export type ButtonActionKind = PanelAction['type'];
 
@@ -119,6 +129,8 @@ export function buildActionForButton(
             return { type: 'discardOrphan', seq: Number(input.seq ?? 0) };
         case 'syncNow':
             return { type: 'syncNow' };
+        case 'exportCsv':
+            return { type: 'exportCsv' };
         case 'probe':
         default:
             return { type: 'probe' };
@@ -163,7 +175,21 @@ export function computeDriftDiff(drift: DriftItem): string {
     return String(Math.round((localNum - serverNum) * 1000000) / 1000000);
 }
 
-const defaultPanelActions: Required<Pick<PanelActions, 'retry' | 'abandon' | 'bindExisting' | 'discardOrphan' | 'quarantineResolve' | 'probe'>> & { syncNow: () => Promise<void> } = {
+export function buildExportCsvSuccessMessage(result: { fileName: string; rowCount: number; excludedDraftCount?: number }): string {
+    const base = `已导出 ${result.fileName}（${result.rowCount} 笔），请到手机「文件管理 → 文档」查看`;
+    return result.excludedDraftCount && result.excludedDraftCount > 0
+        ? `${base}（另有 ${result.excludedDraftCount} 笔本地未确认草稿未导出）`
+        : base;
+}
+
+export function buildExportCsvErrorMessage(err: unknown): string {
+    const message = err instanceof Error && err.message
+        ? err.message
+        : (typeof err === 'string' && err ? err : '未知错误');
+    return `导出失败：${message}`;
+}
+
+const defaultPanelActions: Required<Pick<PanelActions, 'retry' | 'abandon' | 'bindExisting' | 'discardOrphan' | 'quarantineResolve' | 'probe' | 'exportCsv'>> & { syncNow: () => Promise<void> } = {
     async retry(seq, overrides) {
         const [{ getDbReady }, { retryFailedOutboxItem }] = await Promise.all([
             import('../db/database.ts'),
@@ -210,6 +236,21 @@ const defaultPanelActions: Required<Pick<PanelActions, 'retry' | 'abandon' | 'bi
     async probe() {
         const { runDeviceDbProbe } = await import('../db/deviceProbe.ts');
         return runDeviceDbProbe();
+    },
+    async exportCsv() {
+        const [{ getDbReady }, { exportLocalTransactionsCsv }, { getOfflinePlatform }] = await Promise.all([
+            import('../db/database.ts'),
+            import('../export/exportCsv.ts'),
+            import('../runtime.ts')
+        ]);
+        const platform = getOfflinePlatform();
+        if (!platform.writePublicDocumentText) {
+            throw new Error('当前环境不支持写入公共文档目录');
+        }
+        return await exportLocalTransactionsCsv({
+            getDriver: getDbReady,
+            writePublicFile: (n, c) => platform.writePublicDocumentText!(n, c)
+        });
     }
 };
 </script>
@@ -308,7 +349,8 @@ function resolveExecutor(): PanelActions {
             discardOrphan: api.discardOrphan,
             quarantineResolve: api.quarantineResolve,
             syncNow: api.runOnce,
-            probe: api.runProbe
+            probe: api.runProbe,
+            exportCsv: api.exportCsv
         };
     }
     return defaultPanelActions;
@@ -381,6 +423,9 @@ async function handleAction(action: PanelAction): Promise<void> {
             case 'probe':
                 await runProbe();
                 return;
+            case 'exportCsv':
+                await onExportCsvClick();
+                return;
         }
         emit('refresh');
     } catch (err) {
@@ -394,6 +439,39 @@ function onSyncNowClick(): void {
 
 function onProbeClick(): void {
     void handleAction({ type: 'probe' });
+}
+
+const exportingCsv = ref(false);
+const exportCsvMessage = ref('');
+const exportCsvError = ref('');
+
+async function onExportCsvClick(): Promise<void> {
+    if (exportingCsv.value || isBusy.value) {
+        return;
+    }
+    exportingCsv.value = true;
+    exportCsvMessage.value = '';
+    exportCsvError.value = '';
+    try {
+        const executor = resolveExecutor();
+        const result = await (executor.exportCsv ?? defaultPanelActions.exportCsv)();
+        if (!result || typeof result !== 'object' ||
+            typeof (result as ExportCsvResultLike).fileName !== 'string' ||
+            typeof (result as ExportCsvResultLike).rowCount !== 'number' ||
+            !Number.isFinite((result as ExportCsvResultLike).rowCount)) {
+            throw new Error('导出结果格式异常');
+        }
+        const r = result as { fileName: string; rowCount: number; excludedDraftCount?: number };
+        exportCsvMessage.value = buildExportCsvSuccessMessage({
+            fileName: r.fileName,
+            rowCount: r.rowCount,
+            ...(r.excludedDraftCount !== undefined ? { excludedDraftCount: r.excludedDraftCount } : {})
+        });
+    } catch (err) {
+        exportCsvError.value = buildExportCsvErrorMessage(err);
+    } finally {
+        exportingCsv.value = false;
+    }
 }
 
 defineExpose({ handleAction, buildActionForButton });
@@ -454,7 +532,7 @@ defineExpose({ handleAction, buildActionForButton });
 
     <ul class="ebk-fixed-notes">
       <li>本地新账在入账确认前以负数临时 ID 显示；已推待确认的账在确认前不可修改</li>
-      <li>分类统计、资产趋势等复杂统计请回网页版查看</li>
+      <li>资产趋势等复杂报表请回网页版查看</li>
       <li>Mac 离线或未登录会话时，历史已入账图片暂不加载，本机新拍图片可随时查看</li>
       <li>从云端恢复的待同步任务（{{ cloudRestoredCount }} 条）由云端同步入账后自动入账显</li>
     </ul>
@@ -487,7 +565,17 @@ defineExpose({ handleAction, buildActionForButton });
       >
         运行本地库自检
       </button>
+      <button
+        type="button"
+        class="ebk-p-btn"
+        :disabled="isBusy || exportingCsv"
+        @click="onExportCsvClick"
+      >
+        {{ exportingCsv ? '正在导出…' : '导出流水 CSV' }}
+      </button>
     </div>
+    <p v-if="exportCsvMessage" class="ebk-note">{{ exportCsvMessage }}</p>
+    <p v-if="exportCsvError" class="ebk-panel-error">{{ exportCsvError }}</p>
     <div v-if="displayProbeReport" class="ebk-probe-report">
       自检摘要：{{ displayProbeReport.summary }}
     </div>

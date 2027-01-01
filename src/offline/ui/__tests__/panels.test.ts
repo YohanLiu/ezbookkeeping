@@ -5,7 +5,9 @@ import type { Component } from 'vue';
 import SyncStatusPanel, {
     buildActionForButton,
     computeDriftDiff,
-    computeSuggestedRetryTime
+    computeSuggestedRetryTime,
+    buildExportCsvSuccessMessage,
+    buildExportCsvErrorMessage
 } from '../SyncStatusPanel.vue';
 import OutboxTasksSection, {
     datetimeLocalToUnixSeconds,
@@ -336,7 +338,8 @@ describe('SyncStatusPanel SSR composition & emits contract', () => {
         expect(html).toContain('>8</');
         expect(html).toContain('待补发确认');
         expect(html).toContain('本地新账在入账确认前以负数临时 ID 显示；已推待确认的账在确认前不可修改');
-        expect(html).toContain('分类统计、资产趋势等复杂统计请回网页版查看');
+        expect(html).toContain('资产趋势等复杂报表请回网页版查看');
+        expect(html).toContain('导出流水 CSV');
         expect(html).toContain('Mac 离线或未登录会话时，历史已入账图片暂不加载，本机新拍图片可随时查看');
         expect(html).toContain('从云端恢复的待同步任务');
         expect(html).toContain('账户 ID：42');
@@ -370,5 +373,29 @@ describe('SyncStatusPanel SSR composition & emits contract', () => {
             '12345678901234567889'
         );
         expect(computeDriftDiff({ accountId: 1, localSum: '10.5', serverBalance: '10' })).toBe('0.5');
+    });
+});
+
+
+describe('SyncStatusPanel CSV export actions and pure message helpers (T06)', () => {
+    it('buildActionForButton routes exportCsv to its own action (before default probe)', () => {
+        expect(buildActionForButton('exportCsv')).toEqual({ type: 'exportCsv' });
+        expect(buildActionForButton('exportCsv')).not.toEqual({ type: 'probe' });
+    });
+
+    it('success and error message builders format draft counts and fallbacks', () => {
+        expect(buildExportCsvSuccessMessage({ fileName: 'ezbookkeeping-20270101-011500.csv', rowCount: 3 })).toBe('已导出 ezbookkeeping-20270101-011500.csv（3 笔），请到手机「文件管理 → 文档」查看');
+        const withDraft = buildExportCsvSuccessMessage({ fileName: 'x.csv', rowCount: 3, excludedDraftCount: 2 });
+        expect(withDraft).toContain('另有 2 笔本地未确认草稿未导出');
+        expect(buildExportCsvSuccessMessage({ fileName: 'x.csv', rowCount: 3, excludedDraftCount: 0 })).not.toContain('未导出');
+        expect(buildExportCsvErrorMessage(new Error('拒绝访问'))).toBe('导出失败：拒绝访问');
+        expect(buildExportCsvErrorMessage({})).toBe('导出失败：未知错误');
+    });
+
+    it('SSR renders cleanly with injected actions and runtimeApi containing exportCsv', async () => {
+        const actions = { exportCsv: async () => ({ fileName: 'x.csv', rowCount: 1, excludedDraftCount: 0 }) };
+        const runtimeApi = { exportCsv: actions.exportCsv };
+        const html = await render(SyncStatusPanel as unknown as Component, { actions, runtimeApi });
+        expect(html).toContain('导出流水 CSV');
     });
 });
