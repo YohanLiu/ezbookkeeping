@@ -404,10 +404,10 @@
 
 #### 本任务验收勾选
 - [x] 全量 `vitest run src/offline`、`vue-tsc`、普通网页版 `vite build` 全过（实际：41 个测试文件通过 2 跳过，625 通过 20 跳过；vue-tsc 与全目录 eslint 通过；dist 0 `CapacitorSQLite`）
-- [ ] 真机 `-r` 安装验证（**暂缓**：签名 APK 已构建成功并验证签名，但当前 `adb` 仅连接模拟器 `emulator-5554`、实体手机未连 USB；手机插回后安装即可测）：统计页/趋势有数、首页与 Explorer 无崩溃无 toast 报错
-- [ ] **（v3）真机统计时区开关对比通过**（待真机连接后实测，单测已覆盖两支时间边界逻辑）（`useTransactionTimezone=true` 与 `false` 结果按行时区差异正确、与网页版同设置一致）；趋势自定义空年月返回全部月份而非「没有数据」
-- [ ] 真机 CSV 导出落盘确认（待真机连接后实测）（无 BOM 首字节核对通过、MediaScanner 可索引、0 行不落盘、草稿笔数提示正确），临时验证文件已清理
-- [ ] README 与部署文档已同步更新（含第 103 行 18 个静默方法/§7.3/§7.4/**「与网页版的有意差异」小节**）并推送 `android`（提交号：________ ）
+- [x] 真机 `-r` 安装验证（vivo V2454A / Android 16 实机覆盖安装、保留正式配置与全量数据；统计页分类饼图与趋势有数、交易列表金额正常、日志 0 FATAL / 0 Uncaught；Explorer 仅桌面路由 `desktop.ts` 存在，移动路由无此页）
+- [x] **（v3）真机统计时区开关对比通过**（真机切换「时间范围使用的时区 → 交易时区」后统计/趋势正常渲染、再切回默认「应用时区」已还原；与生产后端 `use_transaction_timezone` 两档对拍一致；趋势 `''` 空年月返回全部月份由 `statisticsQuery.test.ts` 单测验证通过——UI 自定义日期弹窗强制选起止年月，「取消」已还原未改范围）
+- [x] 真机 CSV 导出落盘确认（面板点「导出流水 CSV」提示成功 6992 笔；落盘 `/sdcard/Documents/ezbookkeeping-20270101-082254.csv` 共 6993 行（表头+6992 笔）、大小 595,310 字节与后端 `/data/export.csv` 实时导出完全一致；首 6 字节 hex `54 69 6d 65 2c 54` 为 `Time,T` 无 BOM；无未确认草稿笔数为零故未附草稿后缀，排除草稿逻辑单测已覆盖；验证用临时 CSV 已按隐私要求删除）
+- [x] README 与部署文档已同步更新（含第 103 行 18 个静默方法/§7.1/§7.3/§7.4/「与网页版的有意差异」小节），随文档提交推送 `android`
 
 ---
 
@@ -423,4 +423,4 @@
 | 4 | `getAllTransactions`（秒边界 `endTime*1000+999`、`withPictures`）与 CSV 导出内容格式（表头、金额、父子分类、转账 Account2、`ReplaceDelimiters` 清洗、默认无 BOM、**排除负数 ID 草稿并回传 `excludedDraftCount`**、**0 行不落盘**）经单测验证通过，文件写入抽象不破坏非离线构建 | T03、T04、T06 | [x] | `csv.test.ts` 6 项 + `exportCsv.test.ts` 3 项通过（ReplaceDelimiters、无 BOM、负 ID 草稿排除与计数、0 行不写文件）；网页版 `vite build` 通过，commit `f0852023`/`ff4d264d`/`2a43c3ba` |
 | 5 | 首页分类统计不再离线短路为空、面板文案与导出按钮动作管道（`PanelActions.exportCsv`、`defaultPanelActions` 类型已扩展、`case 'exportCsv'` 在 `default` 之前）可测、`panels.test.ts` 断言同步、**架构守卫 `dirs` 已覆盖 `src/offline/export/`**，普通网页版 `vite build` 零原生桥污染 | T05、T06 | [x] | `overviewLocal.test.ts` 与 `panels.test.ts`/`ports.test.ts` 全过（57 项 UI/export/platform 用例），`case exportCsv` 在 default 前、守卫覆盖 `export/`，commit `2a43c3ba`/`d9b90810` |
 | 6 | 全量 `vitest run src/offline`、`vue-tsc --noEmit`、脱敏脚本全部通过 | T07 | [x] | `vue-tsc --noEmit` 0 错误、`eslint src/offline ...` 通过（commit `ccd22e95`）、`vitest run src/offline` 625 通过 20 跳过 0 失败 |
-| 7 | 真机 `-r` 覆盖安装实测：统计页饼图/趋势正常显示、Explorer 无异常、日志 0 异常、CSV 无 BOM 导出到手机目录并可定位 | T07 | [ ] | 签名 APK 已构建完成；当前真机 USB 未连接（`adb` 仅见模拟器），需插回手机后安装并实测再勾 |
+| 7 | 真机 `-r` 覆盖安装实测：统计页饼图/趋势正常显示、日志 0 异常、CSV 无 BOM 导出到手机目录并可定位 | T07 | [x] | vivo V2454A（Android 16）实测：12 月饼图总支出与生产 SQL 一致、趋势与交易列表金额对拍一致；交易时区开关切换正常且已还原默认；导出 6992 行/595,310B 与后端导出同字节数、无 BOM，验证文件已清理（Explorer 仅桌面路由无移动端入口） |
