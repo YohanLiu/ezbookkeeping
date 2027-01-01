@@ -49,13 +49,11 @@
         <div class="text-caption text-medium-emphasis pa-2" v-if="offlineMode">离线模式下资产趋势暂不在本地计算，请回网页版查看完整统计。</div>
     </template>
 
-    <template v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking">
-        <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
-                                          :date-type="widget.settings['dateRange'] as number"
-                                          :category-level="widget.settings['categoryLevel'] as string"
-                                          :item-count="widget.settings['itemCount'] as number" />
-        <div class="text-caption text-medium-emphasis pa-2" v-if="offlineMode">离线模式下分类统计暂不在本地计算，请回网页版查看完整统计。</div>
-    </template>
+    <expense-category-ranking-widget :loading="loading" :title="widgetTitle"
+                                      :date-type="widget.settings['dateRange'] as number"
+                                      :category-level="widget.settings['categoryLevel'] as string"
+                                      :item-count="widget.settings['itemCount'] as number"
+                                      v-else-if="widget.type === OverviewWidgetType.ExpenseCategoryRanking" />
 
     <recent-transactions-widget :loading="loading" :editing="editing" :title="widgetTitle"
                                 :item-count="widget.settings['itemCount'] as number"

@@ -45,29 +45,31 @@ describe('overview store offline short-circuit', () => {
         setDefaultTimezone();
     });
 
-    it('resolves fixed empty results without calling services in offline mode', async () => {
+    it('offline mode calls services.getTransactionStatistics for category statistics while asset trends stay short-circuited', async () => {
         setOfflineFlag(true);
 
-        const getStatistics = vi.spyOn(services, 'getTransactionStatistics').mockRejectedValue(new Error('network should not be called'));
+        const statisticsResult = {
+            startTime: 1,
+            endTime: 2,
+            items: [{ categoryId: 'c1', accountId: 'a1', amount: '1234' }]
+        };
+        const getStatistics = vi.spyOn(services, 'getTransactionStatistics').mockResolvedValue({
+            data: { success: true, result: statisticsResult }
+        } as never);
         const getAssetTrends = vi.spyOn(services, 'getTransactionStatisticsAssetTrends').mockRejectedValue(new Error('network should not be called'));
 
         const overviewStore = useOverviewStore();
 
         const statistics = await overviewStore.loadTransactionCategoryStatistics({ force: true, dateType: DateRange.ThisMonth.type });
-        expect(Array.isArray(statistics.items)).toBe(true);
-        expect(statistics.items).toEqual([]);
-        expect(typeof statistics.startTime).toBe('number');
-        expect(typeof statistics.endTime).toBe('number');
+        expect(statistics).toEqual(statisticsResult);
+
+        const cached = await overviewStore.loadTransactionCategoryStatistics({ force: false, dateType: DateRange.ThisMonth.type });
+        expect(cached).toEqual(statisticsResult);
+        expect(getStatistics).toHaveBeenCalledTimes(1);
 
         const trends = await overviewStore.loadTransactionAssetTrends({ force: true, months: 6 });
         expect(Array.isArray(trends)).toBe(true);
         expect(trends).toEqual([]);
-
-        // Subsequent cached calls still resolve without hitting services
-        await expect(overviewStore.loadTransactionCategoryStatistics({ force: false, dateType: DateRange.ThisMonth.type })).resolves.toEqual(statistics);
-        await expect(overviewStore.loadTransactionAssetTrends({ force: false, months: 6 })).resolves.toEqual(trends);
-
-        expect(getStatistics).not.toHaveBeenCalled();
         expect(getAssetTrends).not.toHaveBeenCalled();
     });
 

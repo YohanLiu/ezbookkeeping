@@ -475,29 +475,6 @@ export const useOverviewStore = defineStore('overview', () => {
     }
 
     function loadTransactionCategoryStatistics({ force, dateType }: { force: boolean, dateType: number }): Promise<TransactionStatisticResponse> {
-        if (isOfflineMode()) {
-            // Offline mode: short-circuit to empty data so the card renders its built-in empty state.
-            // OverviewWidget.vue shows the offline "view full report on web" hint above/below this card.
-            let requestDateRange: StartEndTime = { startTime: 0, endTime: 0 };
-
-            if (dateType === DateRange.ThisMonth.type) {
-                requestDateRange = transactionDataRange.value.thisMonth;
-            } else if (dateType === DateRange.ThisYear.type) {
-                requestDateRange = transactionDataRange.value.thisYear;
-            }
-
-            const emptyResult: TransactionStatisticResponse = {
-                startTime: requestDateRange.startTime,
-                endTime: requestDateRange.endTime,
-                items: []
-            };
-
-            transactionCategoryStatisticsData.value[dateType] = emptyResult;
-            transactionCategoryStatisticsStateInvalid.value[dateType] = false;
-
-            return Promise.resolve(emptyResult);
-        }
-
         if (transactionDataRange.value.today.startTime !== getTodayFirstUnixTime()) {
             updateTransactionDateRange();
             transactionCategoryStatisticsData.value = {};
