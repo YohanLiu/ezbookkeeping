@@ -12,6 +12,7 @@
 - **离线草稿改删（D26）**：本地新建流水先落在本地临时负数 ID 行并进入 `outbox` 队列；在尚未推送到 Mac 前（`pending` 且 `pushed_once=0`）可直接在本地修改/删除。推走后锁定本地改删，避免双写冲突。
 - **Mac 做唯一写生产库的入口**：`sync-daemon` 常驻运行在 macOS 上，通过官方 REST API（带 `X-Timezone-Offset` 和 API Token）把桶里的 `outbox` 串行回放到生产后端，**绝不直接写生产 SQLite**。
 - **安全回放红线**：4xx 带 JSON `errorCode` 判确定性失败 `failed`；5xx、超时、断连、EOF 一律判 **`unknown` 且绝不自动重 POST**，转入 D14 快照只读核查 / 候选挂起（`hold`）与人工结案流程，杜绝重复入账。
+- **本地统计与实用工具**：支持本地分类统计（饼图/条形图）与收支趋势、本月计划交易推算、`getAllTransactions` 全量查询与面板一键导出 CSV 到手机「文档」目录。
 - **S3 私有桶中继**：手机与 Mac 之间通过七牛 Kodo 的 S3 接口（SigV4 签名、path-style）交换 `outbox/`、`acks/`、`confirm/`、`changes/` 批次与快照 `bootstrap`，桶内数据保持私有桶 ACL 保护。
 - **图片支持**：离线选图存手机私有目录并生成 sha256，先 PUT 暂存图片到 `staging_pictures/` 再推信封；历史图片在 Mac 可达且有会话时从后端 `originalUrl` 拉取，断网走本地缓存/占位。
 - **灾难与幂等保护**：`clientSessionId` 持久化幂等去重、`epoch` 灾难隔离（情形 A/B/C 恢复）、`seq` 高水位重算、`MODIFY_BALANCE` 时间冲突顺延建议、daemon 每日状态库 gzip 备份到私有桶。
@@ -29,7 +30,7 @@
 ### 对上游老文件的改动范围
 为便于后续合并上游 `main`，改动保持最小收口：
 - 原有核心入口文件小改：`vite.config.ts`、`src/lib/services.ts`、`src/lib/userstate.ts`、`src/stores/overview.ts`、`src/MobileApp.vue`。
-- 另外 `src/views/mobile/overview/OverviewWidget.vue` 与 `src/views/desktop/overview/OverviewWidget.vue` 在获得授权后加了离线「请回网页版查看完整统计」提示（commit `e48f1589`），`SyncStatusPanel.vue` / `OfflineRootOverlay.vue` 修了一个全局按钮宽度兼容（commit `5c5e7479`）。
+- 另外 `src/views/mobile/overview/OverviewWidget.vue` 与 `src/views/desktop/overview/OverviewWidget.vue` 在获得授权后调整过离线提示（分类统计支持本地计算后，已移除分类排行卡片的提示、仅保留未适配资产趋势的提示，commit `e48f1589` 与 `d9b90810`），`SyncStatusPanel.vue` / `OfflineRootOverlay.vue` 修了一个全局按钮宽度兼容（commit `5c5e7479`）。
 - `src/stores/transaction.ts`、路由、`package.json`/`package-lock.json`、后端 `pkg/`、根 `go.mod`/`go.sum` 均保持零改动。
 
 ## 3. 目录速览
