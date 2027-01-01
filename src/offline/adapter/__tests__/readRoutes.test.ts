@@ -670,7 +670,7 @@ describe('A25 readRoutes', () => {
 
 
     it('T04 new local handlers: getAllTransactions (incl withPictures), statistics, trends and real scheduled calculation', async () => {
-        const picSpy = vi.fn(async (_id: string) => [{ id: 'pic1' }] as unknown as TransactionPictureInfoBasicResponse[]);
+        const picSpy = vi.fn(async () => [{ id: 'pic1' }] as unknown as TransactionPictureInfoBasicResponse[]);
         const routes = createReadRoutes({
             getDriver: async () => driver,
             resolvePictures: picSpy
